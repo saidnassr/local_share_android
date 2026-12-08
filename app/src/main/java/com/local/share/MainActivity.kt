@@ -1,5 +1,6 @@
 package com.local.share
 
+import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -66,7 +67,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(18), dp(20), dp(18), dp(18))
         }
 
-        // الشريط العلوي (العنوان + شارة الحالة)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -91,7 +91,6 @@ class MainActivity : AppCompatActivity() {
         header.addView(badgeView)
         root.addView(header)
 
-        // بطاقة شريط التقدم (تظهر فقط أثناء الإرسال)
         progressCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#1E293B", "#334155", 14)
@@ -114,7 +113,6 @@ class MainActivity : AppCompatActivity() {
         progressCard.addView(progressBar)
         root.addView(progressCard)
 
-        // عنوان قسم الأجهزة
         val peersTitle = TextView(this).apply {
             text = "الأجهزة المتاحة على الشبكة"
             textSize = 14f
@@ -124,13 +122,10 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(peersTitle)
 
-        // حاوية بطاقات الأجهزة
         val peersScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.4f)
         }
-        peersContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        peersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         emptyView = TextView(this).apply {
             text = "جاري البحث عن أجهزة الكمبيوتر على نفس الشبكة...\nتأكد من تشغيل البرنامج على الكمبيوتر"
             textSize = 14f
@@ -143,7 +138,6 @@ class MainActivity : AppCompatActivity() {
         peersScroll.addView(peersContainer)
         root.addView(peersScroll)
 
-        // سجل النشاط
         val logTitle = TextView(this).apply {
             text = "سجل النشاط"
             textSize = 14f
@@ -159,7 +153,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.8f)
         }
         logText = TextView(this).apply {
-            text = "جاهز لنقل الملفات..."
+            text = "جاهز لنقل الملفات والنصوص..."
             textSize = 12f
             setTextColor(Color.parseColor("#CBD5E1"))
         }
@@ -171,8 +165,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun createPeerCard(peer: Peer): View {
         val card = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = roundedBg("#1E293B", "#334155", 14)
             setPadding(dp(16), dp(14), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(
@@ -180,10 +173,6 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(10) }
         }
 
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
         val nameTv = TextView(this).apply {
             text = "💻  ${peer.name}"
             textSize = 16f
@@ -194,28 +183,94 @@ class MainActivity : AppCompatActivity() {
             text = "${peer.os} • ${peer.ip}"
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(4), 0, dp(12))
         }
-        infoCol.addView(nameTv)
-        infoCol.addView(subTv)
 
-        val sendBtn = Button(this).apply {
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val sendFileBtn = Button(this).apply {
             text = "إرسال ملف"
             textSize = 13f
             isAllCaps = false
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             background = roundedBg("#3B82F6", null, 10)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
             setOnClickListener {
                 selectedPeer = peer
                 pickFile.launch(arrayOf("*/*"))
             }
         }
 
-        card.addView(infoCol)
-        card.addView(sendBtn)
+        val sendTextBtn = Button(this).apply {
+            text = "إرسال نص"
+            textSize = 13f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundedBg("#10B981", null, 10)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { showSendTextDialog(peer) }
+        }
+
+        btnRow.addView(sendFileBtn)
+        btnRow.addView(sendTextBtn)
+
+        card.addView(nameTv)
+        card.addView(subTv)
+        card.addView(btnRow)
         return card
+    }
+
+    private fun showSendTextDialog(peer: Peer) {
+        val input = EditText(this).apply {
+            hint = "اكتب أو الصق النص أو الرابط هنا..."
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val container = FrameLayout(this).apply {
+            setPadding(dp(20), dp(10), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("إرسال نص إلى ${peer.name}")
+            .setView(container)
+            .setPositiveButton("إرسال") { _, _ ->
+                val text = input.text.toString().trim()
+                if (text.isNotEmpty()) sendText(text, peer)
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun sendText(text: String, peer: Peer) {
+        thread {
+            try {
+                val url = URL("http://${peer.ip}:${peer.port}/text")
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                    setFixedLengthStreamingMode(bytes.size)
+                }
+                conn.outputStream.use { it.write(bytes) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == 200) {
+                    appendLog("💬 تم إرسال نص إلى ${peer.name} ✓")
+                } else {
+                    appendLog("فشل إرسال النص (رمز $code)")
+                }
+            } catch (e: Exception) {
+                appendLog("خطأ أثناء إرسال النص: ${e.message}")
+            }
+        }
     }
 
     private fun appendLog(msg: String) {
