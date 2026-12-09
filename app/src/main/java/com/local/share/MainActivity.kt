@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -26,6 +27,8 @@ import java.net.*
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 data class Peer(
@@ -41,9 +44,10 @@ data class Peer(
 class MainActivity : AppCompatActivity() {
     private val discoveryPort = 45454
     private val receiverPort = 8080
-    private val selfId by lazy { "android_${Build.MODEL.replace(" ", "_")}_${System.identityHashCode(this)}" }
     private val peers = ConcurrentHashMap<String, Peer>()
+    private val peerPins = ConcurrentHashMap<String, String>()
     private var selectedPeer: Peer? = null
+    private var selectedPeerPin: String = ""
     @Volatile private var running = true
     private var serverSocket: ServerSocket? = null
 
@@ -56,6 +60,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logText: TextView
 
     private val prefs by lazy { getSharedPreferences("local_share_prefs", Context.MODE_PRIVATE) }
+
+    private val selfId: String
+        get() {
+            var id = prefs.getString("self_id", null)
+            if (id == null) {
+                id = "android_${UUID.randomUUID().toString().take(8)}"
+                prefs.edit().putString("self_id", id).apply()
+            }
+            return id
+        }
+
     private var deviceName: String
         get() = prefs.getString("device_name", Build.MODEL ?: "Android") ?: "Android"
         set(v) { prefs.edit().putString("device_name", v).apply() }
@@ -64,9 +79,25 @@ class MainActivity : AppCompatActivity() {
         get() = prefs.getString("pin", "") ?: ""
         set(v) { prefs.edit().putString("pin", v).apply() }
 
+    private fun getTrustedDevices(): MutableMap<String, String> {
+        val map = mutableMapOf<String, String>()
+        val raw = prefs.getString("trusted_devices", "{}") ?: "{}"
+        try {
+            val obj = JSONObject(raw)
+            obj.keys().forEach { k -> map[k] = obj.optString(k, k) }
+        } catch (_: Exception) {}
+        return map
+    }
+
+    private fun saveTrustedDevices(map: Map<String, String>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("trusted_devices", obj.toString()).apply()
+    }
+
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val peer = selectedPeer
-        if (uri != null && peer != null) sendFile(uri, peer)
+        if (uri != null && peer != null) sendFile(uri, peer, selectedPeerPin)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,6 +121,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatSize(bytes: Long): String {
+        if (bytes <= 0) return "غير معروف"
+        val units = arrayOf("B", "KB", "MB", "GB")
+        var v = bytes.toDouble()
+        var idx = 0
+        while (v >= 1024 && idx < units.lastIndex) {
+            v /= 1024
+            idx++
+        }
+        return if (idx == 0) "${v.toLong()} B" else String.format(Locale.US, "%.1f %s", v, units[idx])
+    }
+
     private fun buildModernUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -98,7 +141,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(18), dp(16), dp(16))
         }
 
-        // الشريط العلوي
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -136,7 +178,6 @@ class MainActivity : AppCompatActivity() {
         header.addView(badgeView)
         root.addView(header)
 
-        // بطاقة التقدم
         progressCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#1E293B", "#334155", 14)
@@ -217,7 +258,7 @@ class MainActivity : AppCompatActivity() {
         val nameLbl = TextView(this).apply { text = "اسم الهاتف على الشبكة:" }
         val nameEt = EditText(this).apply { setText(deviceName) }
         val pinLbl = TextView(this).apply {
-            text = "رمز PIN (اختياري للحماية):"
+            text = "رمز PIN لحماية هذا الهاتف (اختياري):"
             setPadding(0, dp(12), 0, 0)
         }
         val pinEt = EditText(this).apply {
@@ -238,6 +279,58 @@ class MainActivity : AppCompatActivity() {
                 appPin = pinEt.text.toString().trim()
                 val pinState = if (appPin.isNotEmpty()) "مفعّل 🔒" else "غير مفعّل"
                 appendLog("✓ تم الحفظ — الاسم: $deviceName | PIN: $pinState")
+            }
+            .setNeutralButton("الأجهزة الموثوقة") { _, _ -> showTrustedDevicesDialog() }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showTrustedDevicesDialog() {
+        val map = getTrustedDevices()
+        if (map.isEmpty()) {
+            Toast.makeText(this, "لا توجد أجهزة موثوقة حالياً", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ids = map.keys.toList()
+        val labels = ids.map { "${map[it]} (اضغط للإزالة)" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("الأجهزة الموثوقة (قبول تلقائي)")
+            .setItems(labels) { _, which ->
+                val removed = map.remove(ids[which])
+                saveTrustedDevices(map)
+                appendLog("🗑 تم إزالة «$removed» من الأجهزة الموثوقة.")
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun withPeerPin(peer: Peer, onReady: (String) -> Unit) {
+        if (!peer.pinRequired) {
+            onReady("")
+            return
+        }
+        val cached = peerPins[peer.id]
+        if (cached != null) {
+            onReady(cached)
+            return
+        }
+        val input = EditText(this).apply {
+            hint = "أدخل رمز PIN"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val container = FrameLayout(this).apply {
+            setPadding(dp(20), dp(10), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("رمز PIN مطلوب لجهاز ${peer.name}")
+            .setView(container)
+            .setPositiveButton("متابعة") { _, _ ->
+                val pin = input.text.toString().trim()
+                if (pin.isNotEmpty()) {
+                    peerPins[peer.id] = pin
+                    onReady(pin)
+                }
             }
             .setNegativeButton("إلغاء", null)
             .show()
@@ -283,8 +376,11 @@ class MainActivity : AppCompatActivity() {
             background = roundedBg("#3B82F6", null, 10)
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) }
             setOnClickListener {
-                selectedPeer = peer
-                pickFile.launch(arrayOf("*/*"))
+                withPeerPin(peer) { pin ->
+                    selectedPeer = peer
+                    selectedPeerPin = pin
+                    pickFile.launch(arrayOf("*/*"))
+                }
             }
         }
 
@@ -296,7 +392,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             background = roundedBg("#10B981", null, 10)
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-            setOnClickListener { showSendTextDialog(peer) }
+            setOnClickListener {
+                withPeerPin(peer) { pin -> showSendTextDialog(peer, pin) }
+            }
         }
 
         btnRow1.addView(sendFileBtn)
@@ -310,7 +408,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             background = roundedBg("#6366F1", null, 10)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
-            setOnClickListener { fetchPeerFiles(peer) }
+            setOnClickListener {
+                withPeerPin(peer) { pin -> fetchPeerFiles(peer, pin) }
+            }
         }
 
         card.addView(nameTv)
@@ -323,7 +423,7 @@ class MainActivity : AppCompatActivity() {
     // ==========================================================
     // 1. تصفح وتحميل ملفات الكمبيوتر
     // ==========================================================
-    private fun fetchPeerFiles(peer: Peer) {
+    private fun fetchPeerFiles(peer: Peer, pin: String) {
         appendLog("📂 جاري جلب قائمة الملفات من ${peer.name}...")
         thread {
             try {
@@ -332,12 +432,13 @@ class MainActivity : AppCompatActivity() {
                     requestMethod = "GET"
                     connectTimeout = 8000
                     readTimeout = 8000
-                    if (appPin.isNotEmpty()) setRequestProperty("X-Pin", appPin)
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                 }
                 val code = conn.responseCode
                 if (code == 401) {
                     conn.disconnect()
-                    appendLog("🔒 رمز PIN غير متطابق! اضبط نفس الرمز من ⚙ إعدادات.")
+                    peerPins.remove(peer.id)
+                    appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
                     return@thread
                 }
                 if (code != 200) {
@@ -364,7 +465,7 @@ class MainActivity : AppCompatActivity() {
                         AlertDialog.Builder(this)
                             .setTitle("ملفات ${peer.name} (اضغط للتحميل)")
                             .setItems(labels.toTypedArray()) { _, which ->
-                                downloadFileFromPeer(peer, names[which])
+                                downloadFileFromPeer(peer, names[which], pin)
                             }
                             .setNegativeButton("إغلاق", null)
                             .show()
@@ -376,7 +477,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadFileFromPeer(peer: Peer, fileName: String) {
+    private fun downloadFileFromPeer(peer: Peer, fileName: String, pin: String) {
         runOnUiThread {
             progressCard.visibility = View.VISIBLE
             progressBar.progress = 0
@@ -388,11 +489,12 @@ class MainActivity : AppCompatActivity() {
                 val url = URL("http://${peer.ip}:${peer.port}/download?name=$encoded")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    if (appPin.isNotEmpty()) setRequestProperty("X-Pin", appPin)
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                 }
                 if (conn.responseCode != 200) {
                     val code = conn.responseCode
                     conn.disconnect()
+                    if (code == 401) peerPins.remove(peer.id)
                     runOnUiThread { progressCard.visibility = View.GONE }
                     appendLog("✗ فشل تحميل $fileName (رمز $code)")
                     return@thread
@@ -479,7 +581,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================================
-    // 2. خادم الاستقبال المباشر على الهاتف (استقبال ملفات ونصوص من الكمبيوتر)
+    // 2. خادم الاستقبال المباشر على الهاتف + السؤال قبل الاستلام
     // ==========================================================
     private fun startReceiverServer() {
         thread {
@@ -497,6 +599,42 @@ class MainActivity : AppCompatActivity() {
                 appendLog("ملاحظة خادم الاستقبال: ${e.message}")
             }
         }
+    }
+
+    private fun askUserPermission(senderId: String, senderName: String, fileName: String, fileSize: Long): Boolean {
+        if (senderId.isNotEmpty() && getTrustedDevices().containsKey(senderId)) {
+            return true
+        }
+        val latch = CountDownLatch(1)
+        var accepted = false
+        runOnUiThread {
+            val builder = AlertDialog.Builder(this)
+                .setTitle("طلب استلام ملف")
+                .setMessage("الجهاز «$senderName» يريد إرسال:\n\n📄 $fileName\n📦 الحجم: ${formatSize(fileSize)}")
+                .setCancelable(false)
+                .setPositiveButton("قبول") { _, _ ->
+                    accepted = true
+                    latch.countDown()
+                }
+                .setNegativeButton("رفض") { _, _ ->
+                    accepted = false
+                    appendLog("✖ تم رفض استلام «$fileName» من $senderName.")
+                    latch.countDown()
+                }
+            if (senderId.isNotEmpty()) {
+                builder.setNeutralButton("قبول دائماً") { _, _ ->
+                    accepted = true
+                    val map = getTrustedDevices()
+                    map[senderId] = senderName
+                    saveTrustedDevices(map)
+                    appendLog("★ تم إضافة «$senderName» إلى الأجهزة الموثوقة.")
+                    latch.countDown()
+                }
+            }
+            builder.show()
+        }
+        latch.await(60, TimeUnit.SECONDS)
+        return accepted
     }
 
     private fun readHeaderLine(input: InputStream): String? {
@@ -549,8 +687,20 @@ class MainActivity : AppCompatActivity() {
 
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
                 val pathOnly = fullPath.substringBefore('?')
+                val query = fullPath.substringAfter('?', "")
+                val senderId = headers["x-sender-id"] ?: ""
+                val senderName = URLDecoder.decode(headers["x-sender-name"] ?: "جهاز على الشبكة", "UTF-8")
 
-                if (pathOnly == "/text") {
+                if (pathOnly == "/ask") {
+                    val rawName = query.split("&").firstOrNull { it.startsWith("name=") }?.substringAfter("name=") ?: "ملف"
+                    val rawSize = query.split("&").firstOrNull { it.startsWith("size=") }?.substringAfter("size=")?.toLongOrNull() ?: 0L
+                    val fileName = URLDecoder.decode(rawName, "UTF-8")
+                    if (askUserPermission(senderId, senderName, fileName, rawSize)) {
+                        sendHttpResponse(output, "200 OK", "{\"status\":\"accepted\"}")
+                    } else {
+                        sendHttpResponse(output, "403 Forbidden", "{\"error\":\"rejected\"}")
+                    }
+                } else if (pathOnly == "/text") {
                     val baos = ByteArrayOutputStream()
                     copyWithLimit(input, baos, contentLength, ByteArray(8192), null)
                     val receivedText = baos.toString("UTF-8")
@@ -559,14 +709,17 @@ class MainActivity : AppCompatActivity() {
                         cm.setPrimaryClip(ClipData.newPlainText("LocalShare", receivedText))
                         Toast.makeText(this, "تم استلام نص ونسخه للحافظة", Toast.LENGTH_SHORT).show()
                     }
-                    appendLog("💬 نص مستلم (نُسخ للحافظة):\n$receivedText")
+                    appendLog("💬 نص مستلم من $senderName (نُسخ للحافظة):\n$receivedText")
                     sendHttpResponse(output, "200 OK")
                 } else if (pathOnly == "/upload") {
-                    val query = fullPath.substringAfter('?', "")
-                    val rawName = query.split("&")
-                        .firstOrNull { it.startsWith("name=") }
-                        ?.substringAfter("name=") ?: "received_file"
+                    val rawName = query.split("&").firstOrNull { it.startsWith("name=") }?.substringAfter("name=") ?: "received_file"
                     val fileName = URLDecoder.decode(rawName, "UTF-8")
+                    if (headers["x-asked"] != "1") {
+                        if (!askUserPermission(senderId, senderName, fileName, contentLength)) {
+                            sendHttpResponse(output, "403 Forbidden", "{\"error\":\"rejected\"}")
+                            return
+                        }
+                    }
                     runOnUiThread {
                         progressCard.visibility = View.VISIBLE
                         progressBar.progress = 0
@@ -595,9 +748,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================================
-    // 3. إرسال النصوص والملفات للكمبيوتر
+    // 3. إرسال النصوص والملفات
     // ==========================================================
-    private fun showSendTextDialog(peer: Peer) {
+    private fun showSendTextDialog(peer: Peer, pin: String) {
         val input = EditText(this).apply {
             hint = "اكتب أو الصق النص أو الرابط هنا..."
             minLines = 3
@@ -613,13 +766,13 @@ class MainActivity : AppCompatActivity() {
             .setView(container)
             .setPositiveButton("إرسال") { _, _ ->
                 val text = input.text.toString().trim()
-                if (text.isNotEmpty()) sendText(text, peer)
+                if (text.isNotEmpty()) sendText(text, peer, pin)
             }
             .setNegativeButton("إلغاء", null)
             .show()
     }
 
-    private fun sendText(text: String, peer: Peer) {
+    private fun sendText(text: String, peer: Peer, pin: String) {
         thread {
             try {
                 val url = URL("http://${peer.ip}:${peer.port}/text")
@@ -628,7 +781,9 @@ class MainActivity : AppCompatActivity() {
                     requestMethod = "POST"
                     doOutput = true
                     setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-                    if (appPin.isNotEmpty()) setRequestProperty("X-Pin", appPin)
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", URLEncoder.encode(deviceName, "UTF-8"))
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                     setFixedLengthStreamingMode(bytes.size)
                 }
                 conn.outputStream.use { it.write(bytes) }
@@ -636,7 +791,10 @@ class MainActivity : AppCompatActivity() {
                 conn.disconnect()
                 when (code) {
                     200 -> appendLog("💬 تم إرسال نص إلى ${peer.name} ✓")
-                    401 -> appendLog("🔒 فشل إرسال النص: رمز PIN غير متطابق")
+                    401 -> {
+                        peerPins.remove(peer.id)
+                        appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
+                    }
                     else -> appendLog("✗ فشل إرسال النص (رمز $code)")
                 }
             } catch (e: Exception) {
@@ -645,21 +803,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendFile(uri: Uri, peer: Peer) {
+    private fun sendFile(uri: Uri, peer: Peer, pin: String) {
         val (fileName, totalSize) = getFileInfo(uri)
-        runOnUiThread {
-            progressCard.visibility = View.VISIBLE
-            progressBar.progress = 0
-            progressText.text = "جاري إرسال: $fileName..."
-        }
+        appendLog("⏳ بانتظار موافقة ${peer.name} على: $fileName...")
         thread {
             try {
-                val encoded = URLEncoder.encode(fileName, "UTF-8")
-                val url = URL("http://${peer.ip}:${peer.port}/upload?name=$encoded")
+                val encodedName = URLEncoder.encode(fileName, "UTF-8")
+                val encSender = URLEncoder.encode(deviceName, "UTF-8")
+
+                // 1. طلب الإذن أولاً
+                val askUrl = URL("http://${peer.ip}:${peer.port}/ask?name=$encodedName&size=$totalSize")
+                val askConn = (askUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 65000
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", encSender)
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
+                }
+                val askCode = askConn.responseCode
+                askConn.disconnect()
+
+                if (askCode == 401) {
+                    peerPins.remove(peer.id)
+                    appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
+                    return@thread
+                }
+                if (askCode == 403) {
+                    appendLog("✖ رفض ${peer.name} استلام «$fileName».")
+                    return@thread
+                }
+                if (askCode != 200) {
+                    appendLog("✗ تعذر الإرسال إلى ${peer.name} (رمز $askCode)")
+                    return@thread
+                }
+
+                // 2. إرسال الملف بعد الموافقة
+                runOnUiThread {
+                    progressCard.visibility = View.VISIBLE
+                    progressBar.progress = 0
+                    progressText.text = "جاري إرسال: $fileName..."
+                }
+                val url = URL("http://${peer.ip}:${peer.port}/upload?name=$encodedName")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    if (appPin.isNotEmpty()) setRequestProperty("X-Pin", appPin)
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", encSender)
+                    setRequestProperty("X-Asked", "1")
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                     if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(65536)
                 }
                 var sent = 0L
@@ -683,10 +875,10 @@ class MainActivity : AppCompatActivity() {
                 val code = conn.responseCode
                 conn.disconnect()
                 runOnUiThread { progressCard.visibility = View.GONE }
-                when (code) {
-                    200 -> appendLog("⬆ تم إرسال \"$fileName\" إلى ${peer.name} ✓")
-                    401 -> appendLog("🔒 فشل الإرسال: رمز PIN غير متطابق")
-                    else -> appendLog("✗ فشل الإرسال إلى ${peer.name} (رمز $code)")
+                if (code == 200) {
+                    appendLog("⬆ تم إرسال \"$fileName\" إلى ${peer.name} ✓")
+                } else {
+                    appendLog("✗ فشل الإرسال إلى ${peer.name} (رمز $code)")
                 }
             } catch (e: Exception) {
                 runOnUiThread { progressCard.visibility = View.GONE }
@@ -696,7 +888,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================================
-    // 4. الاكتشاف المتبادل على الشبكة (UDP Broadcast + Listener)
+    // 4. الاكتشاف المتبادل على الشبكة
     // ==========================================================
     private fun startDiscoveryBroadcaster() {
         thread {
