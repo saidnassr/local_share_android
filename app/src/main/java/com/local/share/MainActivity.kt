@@ -1164,7 +1164,7 @@ class MainActivity : AppCompatActivity() {
 الإصدار الجديد: $remoteCode
 
 هل تريد تحميل التحديث وتثبيته الآن؟")
-                            .setPositiveButton("تحديث الآن") { _, _ -> downloadAndInstallApk(apkUrl, remoteCode) }
+                            .setPositiveButton("تحديث الآن") { _: android.content.DialogInterface, _: Int -> downloadAndInstallApk(apkUrl, remoteCode) }
                             .setNegativeButton("لاحقاً", null)
                             .show()
                     }
