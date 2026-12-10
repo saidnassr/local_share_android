@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -18,9 +19,11 @@ import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.webkit.MimeTypeMap
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -42,11 +45,14 @@ data class Peer(
     var lastSeen: Long
 )
 
+data class ReceivedFile(val name: String, val uri: Uri)
+
 class MainActivity : AppCompatActivity() {
     private val discoveryPort = 45454
     private val receiverPort = 8080
     private val peers = ConcurrentHashMap<String, Peer>()
     private val peerPins = ConcurrentHashMap<String, String>()
+    private val receivedFiles = mutableListOf<ReceivedFile>()
     private var selectedPeer: Peer? = null
     private var selectedPeerPin: String = ""
     @Volatile private var running = true
@@ -59,6 +65,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressCard: LinearLayout
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var recentFileCard: LinearLayout
+    private lateinit var recentFileName: TextView
+    private lateinit var recentListBtn: Button
     private lateinit var logText: TextView
 
     private val prefs by lazy { getSharedPreferences("local_share_prefs", Context.MODE_PRIVATE) }
@@ -97,7 +106,6 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("trusted_devices", obj.toString()).apply()
     }
 
-    // اختيار عدة ملفات في وقت واحد
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         val peer = selectedPeer
         if (uris.isNotEmpty() && peer != null) sendFiles(uris, peer, selectedPeerPin)
@@ -108,7 +116,6 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.parseColor("#0F172A")
         window.navigationBarColor = Color.parseColor("#0F172A")
 
-        // تفعيل استقبال حزم البحث الشبكي (UDP Broadcast) على جميع الهواتف
         try {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             multicastLock = wifi.createMulticastLock("LocalShareLock").apply {
@@ -143,6 +150,42 @@ class MainActivity : AppCompatActivity() {
             idx++
         }
         return if (idx == 0) "${v.toLong()} B" else String.format(Locale.US, "%.1f %s", v, units[idx])
+    }
+
+    private fun openFileUri(file: ReceivedFile) {
+        try {
+            val ext = file.name.substringAfterLast('.', "").lowercase(Locale.US)
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(file.uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(intent, "فتح ${file.name}"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "لا يوجد تطبيق مناسب لفتح هذا الملف", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun recordReceivedFile(name: String, uri: Uri) {
+        val rf = ReceivedFile(name, uri)
+        runOnUiThread {
+            receivedFiles.add(0, rf)
+            recentFileName.text = "📄 $name"
+            recentListBtn.text = "الكل (${receivedFiles.size})"
+            recentListBtn.visibility = if (receivedFiles.size > 1) View.VISIBLE else View.GONE
+            recentFileCard.visibility = View.VISIBLE
+        }
+    }
+
+    private fun showReceivedFilesList() {
+        if (receivedFiles.isEmpty()) return
+        val names = receivedFiles.map { "📄 ${it.name}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("الملفات المستلمة (اضغط للفتح)")
+            .setItems(names) { _, which -> openFileUri(receivedFiles[which]) }
+            .setNegativeButton("إغلاق", null)
+            .show()
     }
 
     private fun buildModernUi(): View {
@@ -197,7 +240,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(10) }
         }
         progressText = TextView(this).apply {
             textSize = 13f
@@ -211,6 +254,57 @@ class MainActivity : AppCompatActivity() {
         progressCard.addView(progressText)
         progressCard.addView(progressBar)
         root.addView(progressCard)
+
+        // بطاقة فتح آخر ملف مستلم مباشرة
+        recentFileCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg("#064E3B", "#10B981", 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        recentFileName = TextView(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#ECFDF5"))
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val openNowBtn = Button(this).apply {
+            text = "فتح"
+            textSize = 12f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundedBg("#10B981", null, 8)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)
+            ).apply { marginStart = dp(6) }
+            setOnClickListener {
+                receivedFiles.firstOrNull()?.let { openFileUri(it) }
+            }
+        }
+        recentListBtn = Button(this).apply {
+            text = "الكل"
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg("#047857", null, 8)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)
+            ).apply { marginStart = dp(6) }
+            setOnClickListener { showReceivedFilesList() }
+        }
+        recentFileCard.addView(recentFileName)
+        recentFileCard.addView(openNowBtn)
+        recentFileCard.addView(recentListBtn)
+        root.addView(recentFileCard)
 
         val peersTitle = TextView(this).apply {
             text = "الأجهزة المتاحة على الشبكة"
@@ -435,9 +529,6 @@ class MainActivity : AppCompatActivity() {
         return card
     }
 
-    // ==========================================================
-    // 1. تصفح وتحميل ملفات الكمبيوتر
-    // ==========================================================
     private fun fetchPeerFiles(peer: Peer, pin: String) {
         appendLog("📂 جاري جلب قائمة الملفات من ${peer.name}...")
         thread {
@@ -515,7 +606,7 @@ class MainActivity : AppCompatActivity() {
                     return@thread
                 }
                 val totalSize = conn.contentLengthLong
-                saveStreamToDownloads(fileName, conn.inputStream, totalSize) { pct ->
+                val savedUri = saveStreamToDownloads(fileName, conn.inputStream, totalSize) { pct ->
                     runOnUiThread {
                         progressBar.progress = pct
                         progressText.text = "جاري تحميل: $fileName ($pct%)"
@@ -524,9 +615,10 @@ class MainActivity : AppCompatActivity() {
                 conn.disconnect()
                 runOnUiThread {
                     progressCard.visibility = View.GONE
-                    Toast.makeText(this, "تم حفظ $fileName في Downloads/LocalShare", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "تم حفظ $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
                 }
-                appendLog("⬇ تم تحميل \"$fileName\" في Downloads/LocalShare ✓")
+                recordReceivedFile(fileName, savedUri)
+                appendLog("⬇ تم تحميل \"$fileName\" ✓")
             } catch (e: Exception) {
                 runOnUiThread { progressCard.visibility = View.GONE }
                 appendLog("✗ خطأ أثناء التحميل: ${e.message}")
@@ -539,7 +631,7 @@ class MainActivity : AppCompatActivity() {
         input: InputStream,
         expectedBytes: Long,
         onProgress: ((Int) -> Unit)? = null
-    ) {
+    ): Uri {
         val safeName = fileName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "file_${System.currentTimeMillis()}" }
         val buffer = ByteArray(65536)
 
@@ -557,6 +649,7 @@ class MainActivity : AppCompatActivity() {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             contentResolver.update(uri, values, null, null)
+            return uri
         } else {
             val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
             val dir = File(baseDir, "LocalShare").apply { mkdirs() }
@@ -564,6 +657,7 @@ class MainActivity : AppCompatActivity() {
             FileOutputStream(outFile).use { out ->
                 copyWithLimit(input, out, expectedBytes, buffer, onProgress)
             }
+            return FileProvider.getUriForFile(this, "$packageName.provider", outFile)
         }
     }
 
@@ -595,9 +689,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==========================================================
-    // 2. خادم الاستقبال المباشر على الهاتف + السؤال قبل الاستلام
-    // ==========================================================
     private fun startReceiverServer() {
         thread {
             try {
@@ -740,7 +831,7 @@ class MainActivity : AppCompatActivity() {
                         progressBar.progress = 0
                         progressText.text = "جاري استقبال: $fileName..."
                     }
-                    saveStreamToDownloads(fileName, input, contentLength) { pct ->
+                    val savedUri = saveStreamToDownloads(fileName, input, contentLength) { pct ->
                         runOnUiThread {
                             progressBar.progress = pct
                             progressText.text = "جاري استقبال: $fileName ($pct%)"
@@ -748,9 +839,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     runOnUiThread {
                         progressCard.visibility = View.GONE
-                        Toast.makeText(this, "تم استلام $fileName في Downloads/LocalShare", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "تم استلام $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
                     }
-                    appendLog("⬇ تم استلام \"$fileName\" وحفظه في Downloads/LocalShare ✓")
+                    recordReceivedFile(fileName, savedUri)
+                    appendLog("⬇ تم استلام \"$fileName\" ✓")
                     sendHttpResponse(output, "200 OK")
                 } else {
                     sendHttpResponse(output, "404 Not Found", "{\"error\":\"not_found\"}")
@@ -762,9 +854,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==========================================================
-    // 3. إرسال النصوص والملفات المتعددة
-    // ==========================================================
     private fun showSendTextDialog(peer: Peer, pin: String) {
         val input = EditText(this).apply {
             hint = "اكتب أو الصق النص أو الرابط هنا..."
@@ -832,7 +921,6 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val encodedName = URLEncoder.encode(fileName, "UTF-8")
 
-                    // 1. طلب الإذن أولاً
                     val askUrl = URL("http://${peer.ip}:${peer.port}/ask?name=$encodedName&size=$totalSize")
                     val askConn = (askUrl.openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
@@ -859,7 +947,6 @@ class MainActivity : AppCompatActivity() {
                         continue
                     }
 
-                    // 2. إرسال الملف بعد الموافقة
                     runOnUiThread {
                         progressCard.visibility = View.VISIBLE
                         progressBar.progress = 0
@@ -913,9 +1000,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==========================================================
-    // 4. الاكتشاف المتبادل على الشبكة
-    // ==========================================================
     private fun startDiscoveryBroadcaster() {
         thread {
             try {
@@ -1006,6 +1090,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
         runOnUiThread {
             val current = logText.text.toString()
             logText.text = "[$ts] $msg\n$current"
