@@ -2,4 +2,5 @@
 <paths>
     <external-files-path name="downloads" path="Download/LocalShare/" />
     <files-path name="internal_downloads" path="LocalShare/" />
+    <cache-path name="updates" path="." />
 </paths>

@@ -1,5 +1,7 @@
 name: Build Android APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,3 +20,13 @@ jobs:
         with:
           name: LocalShare-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish Release for In-App Update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          cp app/build/outputs/apk/debug/app-debug.apk LocalShare.apk
+          gh release create "$TAG" LocalShare.apk \
+            --title "Local Share (Build $GITHUB_RUN_NUMBER)" \
+            --notes "تحديث تلقائي رقم $GITHUB_RUN_NUMBER" \
+            --latest

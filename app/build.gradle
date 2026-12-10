@@ -2,6 +2,7 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
 }
+def buildNum = System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 10
 android {
     namespace 'com.local.share'
     compileSdk 34
@@ -9,8 +10,8 @@ android {
         applicationId "com.local.share"
         minSdk 24
         targetSdk 34
-        versionCode 2
-        versionName "2.0"
+        versionCode buildNum
+        versionName "2.4.${buildNum}"
     }
     signingConfigs {
         debug {

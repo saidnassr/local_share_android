@@ -128,6 +128,7 @@ class MainActivity : AppCompatActivity() {
         startDiscoveryListener()
         startDiscoveryBroadcaster()
         startReceiverServer()
+        checkForUpdates(silent = true)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -375,6 +376,17 @@ class MainActivity : AppCompatActivity() {
         layout.addView(nameEt)
         layout.addView(pinLbl)
         layout.addView(pinEt)
+        val updateBtn = Button(this).apply {
+            text = "🔄 البحث عن تحديث للتطبيق"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg("#3B82F6", null, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
+            setOnClickListener { checkForUpdates(silent = false) }
+        }
+        layout.addView(updateBtn)
 
         AlertDialog.Builder(this)
             .setTitle("إعدادات الجهاز")
@@ -1094,6 +1106,127 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             val current = logText.text.toString()
             logText.text = "[$ts] $msg\n$current"
+        }
+    }
+
+
+    private fun getCurrentVersionCode(): Long {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+            else @Suppress("DEPRECATION") info.versionCode.toLong()
+        } catch (_: Exception) { 0L }
+    }
+
+    private fun checkForUpdates(silent: Boolean) {
+        if (!silent) appendLog("🔄 جاري البحث عن تحديثات جديدة...")
+        thread {
+            try {
+                val url = URL("https://api.github.com/repos/saidnassr/local_share_android/releases/latest")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "LocalShare-Android")
+                }
+                if (conn.responseCode != 200) {
+                    conn.disconnect()
+                    if (!silent) runOnUiThread {
+                        Toast.makeText(this, "تعذر التحقق من التحديثات الآن", Toast.LENGTH_SHORT).show()
+                    }
+                    return@thread
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                conn.disconnect()
+                val json = JSONObject(body)
+                val tag = json.optString("tag_name", "")
+                val remoteCode = tag.removePrefix("build-").toLongOrNull() ?: 0L
+                val currentCode = getCurrentVersionCode()
+
+                val assets = json.optJSONArray("assets")
+                var apkUrl = ""
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        if (a.optString("name").endsWith(".apk")) {
+                            apkUrl = a.optString("browser_download_url")
+                            break
+                        }
+                    }
+                }
+
+                if (remoteCode > currentCode && apkUrl.isNotEmpty()) {
+                    runOnUiThread {
+                        AlertDialog.Builder(this)
+                            .setTitle("يتوفر تحديث جديد 🎉")
+                            .setMessage("الإصدار الحالي: $currentCode
+الإصدار الجديد: $remoteCode
+
+هل تريد تحميل التحديث وتثبيته الآن؟")
+                            .setPositiveButton("تحديث الآن") { _, _ -> downloadAndInstallApk(apkUrl, remoteCode) }
+                            .setNegativeButton("لاحقاً", null)
+                            .show()
+                    }
+                } else if (!silent) {
+                    runOnUiThread {
+                        Toast.makeText(this, "أنت تستخدم أحدث إصدار ($currentCode) ✓", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                if (!silent) appendLog("✗ تعذر فحص التحديث: ${e.message}")
+            }
+        }
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String, version: Long) {
+        runOnUiThread {
+            progressCard.visibility = View.VISIBLE
+            progressBar.progress = 0
+            progressText.text = "جاري تحميل التحديث ($version)..."
+        }
+        thread {
+            try {
+                val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                }
+                val total = conn.contentLengthLong
+                val apkFile = File(cacheDir, "update.apk")
+                conn.inputStream.use { input ->
+                    FileOutputStream(apkFile).use { output ->
+                        val buf = ByteArray(65536)
+                        var copied = 0L
+                        var n: Int
+                        while (input.read(buf).also { n = it } != -1) {
+                            output.write(buf, 0, n)
+                            copied += n
+                            if (total > 0) {
+                                val pct = ((copied * 100) / total).toInt()
+                                runOnUiThread {
+                                    progressBar.progress = pct
+                                    progressText.text = "جاري تحميل التحديث ($pct%)"
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                runOnUiThread {
+                    progressCard.visibility = View.GONE
+                    val apkUri = FileProvider.getUriForFile(this, "$packageName.provider", apkFile)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { progressCard.visibility = View.GONE }
+                appendLog("✗ فشل تحميل التحديث: ${e.message}")
+            }
         }
     }
 
