@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -50,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedPeerPin: String = ""
     @Volatile private var running = true
     private var serverSocket: ServerSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private lateinit var badgeView: TextView
     private lateinit var peersContainer: LinearLayout
@@ -95,15 +97,25 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("trusted_devices", obj.toString()).apply()
     }
 
-    private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    // اختيار عدة ملفات في وقت واحد
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         val peer = selectedPeer
-        if (uri != null && peer != null) sendFile(uri, peer, selectedPeerPin)
+        if (uris.isNotEmpty() && peer != null) sendFiles(uris, peer, selectedPeerPin)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#0F172A")
         window.navigationBarColor = Color.parseColor("#0F172A")
+
+        // تفعيل استقبال حزم البحث الشبكي (UDP Broadcast) على جميع الهواتف
+        try {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            multicastLock = wifi.createMulticastLock("LocalShareLock").apply {
+                setReferenceCounted(true)
+                acquire()
+            }
+        } catch (_: Exception) {}
 
         setContentView(buildModernUi())
         startDiscoveryListener()
@@ -214,7 +226,7 @@ class MainActivity : AppCompatActivity() {
         }
         peersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         emptyView = TextView(this).apply {
-            text = "جاري البحث عن الأجهزة على نفس الشبكة...\nتأكد من تشغيل البرنامج على الكمبيوتر"
+            text = "جاري البحث عن الأجهزة على نفس الشبكة...\nتأكد من تشغيل البرنامج على الجهاز الآخر"
             textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#64748B"))
@@ -346,9 +358,10 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(10) }
         }
 
+        val icon = if (peer.os.equals("Android", ignoreCase = true)) "📱" else "💻"
         val lock = if (peer.pinRequired) " 🔒" else ""
         val nameTv = TextView(this).apply {
-            text = "💻  ${peer.name}$lock"
+            text = "$icon  ${peer.name}$lock"
             textSize = 16f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#F8FAFC"))
@@ -368,7 +381,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sendFileBtn = Button(this).apply {
-            text = "إرسال ملف"
+            text = "إرسال ملفات"
             textSize = 13f
             isAllCaps = false
             setTypeface(null, Typeface.BOLD)
@@ -379,7 +392,7 @@ class MainActivity : AppCompatActivity() {
                 withPeerPin(peer) { pin ->
                     selectedPeer = peer
                     selectedPeerPin = pin
-                    pickFile.launch(arrayOf("*/*"))
+                    pickFiles.launch(arrayOf("*/*"))
                 }
             }
         }
@@ -400,23 +413,25 @@ class MainActivity : AppCompatActivity() {
         btnRow1.addView(sendFileBtn)
         btnRow1.addView(sendTextBtn)
 
-        val browseBtn = Button(this).apply {
-            text = "📂 تصفح وتحميل ملفات ${peer.name}"
-            textSize = 13f
-            isAllCaps = false
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            background = roundedBg("#6366F1", null, 10)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
-            setOnClickListener {
-                withPeerPin(peer) { pin -> fetchPeerFiles(peer, pin) }
-            }
-        }
-
         card.addView(nameTv)
         card.addView(subTv)
         card.addView(btnRow1)
-        card.addView(browseBtn)
+
+        if (!peer.os.equals("Android", ignoreCase = true)) {
+            val browseBtn = Button(this).apply {
+                text = "📂 تصفح وتحميل ملفات ${peer.name}"
+                textSize = 13f
+                isAllCaps = false
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundedBg("#6366F1", null, 10)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
+                setOnClickListener {
+                    withPeerPin(peer) { pin -> fetchPeerFiles(peer, pin) }
+                }
+            }
+            card.addView(browseBtn)
+        }
         return card
     }
 
@@ -748,7 +763,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================================
-    // 3. إرسال النصوص والملفات
+    // 3. إرسال النصوص والملفات المتعددة
     // ==========================================================
     private fun showSendTextDialog(peer: Peer, pin: String) {
         val input = EditText(this).apply {
@@ -803,86 +818,97 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendFile(uri: Uri, peer: Peer, pin: String) {
-        val (fileName, totalSize) = getFileInfo(uri)
-        appendLog("⏳ بانتظار موافقة ${peer.name} على: $fileName...")
+    private fun sendFiles(uris: List<Uri>, peer: Peer, pin: String) {
+        val totalFiles = uris.size
         thread {
-            try {
-                val encodedName = URLEncoder.encode(fileName, "UTF-8")
-                val encSender = URLEncoder.encode(deviceName, "UTF-8")
+            val encSender = URLEncoder.encode(deviceName, "UTF-8")
+            var successCount = 0
 
-                // 1. طلب الإذن أولاً
-                val askUrl = URL("http://${peer.ip}:${peer.port}/ask?name=$encodedName&size=$totalSize")
-                val askConn = (askUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8000
-                    readTimeout = 65000
-                    setRequestProperty("X-Sender-Id", selfId)
-                    setRequestProperty("X-Sender-Name", encSender)
-                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
-                }
-                val askCode = askConn.responseCode
-                askConn.disconnect()
+            for ((index, uri) in uris.withIndex()) {
+                val (fileName, totalSize) = getFileInfo(uri)
+                val prefix = if (totalFiles > 1) "(${index + 1}/$totalFiles) " else ""
+                appendLog("⏳ ${prefix}بانتظار موافقة ${peer.name} على: $fileName...")
 
-                if (askCode == 401) {
-                    peerPins.remove(peer.id)
-                    appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
-                    return@thread
-                }
-                if (askCode == 403) {
-                    appendLog("✖ رفض ${peer.name} استلام «$fileName».")
-                    return@thread
-                }
-                if (askCode != 200) {
-                    appendLog("✗ تعذر الإرسال إلى ${peer.name} (رمز $askCode)")
-                    return@thread
-                }
+                try {
+                    val encodedName = URLEncoder.encode(fileName, "UTF-8")
 
-                // 2. إرسال الملف بعد الموافقة
-                runOnUiThread {
-                    progressCard.visibility = View.VISIBLE
-                    progressBar.progress = 0
-                    progressText.text = "جاري إرسال: $fileName..."
-                }
-                val url = URL("http://${peer.ip}:${peer.port}/upload?name=$encodedName")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    doOutput = true
-                    setRequestProperty("X-Sender-Id", selfId)
-                    setRequestProperty("X-Sender-Name", encSender)
-                    setRequestProperty("X-Asked", "1")
-                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
-                    if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(65536)
-                }
-                var sent = 0L
-                val buffer = ByteArray(65536)
-                contentResolver.openInputStream(uri)?.use { input ->
-                    conn.outputStream.use { output ->
-                        var bytesRead: Int
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
-                            sent += bytesRead
-                            if (totalSize > 0) {
-                                val pct = ((sent * 100) / totalSize).toInt()
-                                runOnUiThread {
-                                    progressBar.progress = pct
-                                    progressText.text = "جاري إرسال: $fileName ($pct%)"
+                    // 1. طلب الإذن أولاً
+                    val askUrl = URL("http://${peer.ip}:${peer.port}/ask?name=$encodedName&size=$totalSize")
+                    val askConn = (askUrl.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 65000
+                        setRequestProperty("X-Sender-Id", selfId)
+                        setRequestProperty("X-Sender-Name", encSender)
+                        if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
+                    }
+                    val askCode = askConn.responseCode
+                    askConn.disconnect()
+
+                    if (askCode == 401) {
+                        peerPins.remove(peer.id)
+                        appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
+                        break
+                    }
+                    if (askCode == 403) {
+                        appendLog("✖ رفض ${peer.name} استلام «$fileName».")
+                        continue
+                    }
+                    if (askCode != 200) {
+                        appendLog("✗ تعذر الإرسال إلى ${peer.name} (رمز $askCode)")
+                        continue
+                    }
+
+                    // 2. إرسال الملف بعد الموافقة
+                    runOnUiThread {
+                        progressCard.visibility = View.VISIBLE
+                        progressBar.progress = 0
+                        progressText.text = "${prefix}جاري إرسال: $fileName..."
+                    }
+                    val url = URL("http://${peer.ip}:${peer.port}/upload?name=$encodedName")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        setRequestProperty("X-Sender-Id", selfId)
+                        setRequestProperty("X-Sender-Name", encSender)
+                        setRequestProperty("X-Asked", "1")
+                        if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
+                        if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(65536)
+                    }
+                    var sent = 0L
+                    val buffer = ByteArray(65536)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        conn.outputStream.use { output ->
+                            var bytesRead: Int
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                output.write(buffer, 0, bytesRead)
+                                sent += bytesRead
+                                if (totalSize > 0) {
+                                    val pct = ((sent * 100) / totalSize).toInt()
+                                    runOnUiThread {
+                                        progressBar.progress = pct
+                                        progressText.text = "${prefix}جاري إرسال: $fileName ($pct%)"
+                                    }
                                 }
                             }
                         }
                     }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code == 200) {
+                        successCount++
+                        appendLog("⬆ ${prefix}تم إرسال \"$fileName\" إلى ${peer.name} ✓")
+                    } else {
+                        appendLog("✗ ${prefix}فشل إرسال \"$fileName\" (رمز $code)")
+                    }
+                } catch (e: Exception) {
+                    appendLog("✗ ${prefix}خطأ أثناء إرسال \"$fileName\": ${e.message}")
                 }
-                val code = conn.responseCode
-                conn.disconnect()
-                runOnUiThread { progressCard.visibility = View.GONE }
-                if (code == 200) {
-                    appendLog("⬆ تم إرسال \"$fileName\" إلى ${peer.name} ✓")
-                } else {
-                    appendLog("✗ فشل الإرسال إلى ${peer.name} (رمز $code)")
-                }
-            } catch (e: Exception) {
-                runOnUiThread { progressCard.visibility = View.GONE }
-                appendLog("✗ خطأ أثناء الإرسال: ${e.message}")
+            }
+
+            runOnUiThread { progressCard.visibility = View.GONE }
+            if (totalFiles > 1) {
+                appendLog("✓ اكتمل إرسال $successCount من $totalFiles ملفات إلى ${peer.name}.")
             }
         }
     }
@@ -989,6 +1015,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         running = false
         try { serverSocket?.close() } catch (_: Exception) {}
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {}
         super.onDestroy()
     }
 }
