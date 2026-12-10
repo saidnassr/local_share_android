@@ -1160,10 +1160,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         AlertDialog.Builder(this)
                             .setTitle("يتوفر تحديث جديد 🎉")
-                            .setMessage("الإصدار الحالي: $currentCode
-الإصدار الجديد: $remoteCode
-
-هل تريد تحميل التحديث وتثبيته الآن؟")
+                            .setMessage("الإصدار الحالي: $currentCode\nالإصدار الجديد: $remoteCode\n\nهل تريد تحميل التحديث وتثبيته الآن؟")
                             .setPositiveButton("تحديث الآن") { _: android.content.DialogInterface, _: Int -> downloadAndInstallApk(apkUrl, remoteCode) }
                             .setNegativeButton("لاحقاً", null)
                             .show()
