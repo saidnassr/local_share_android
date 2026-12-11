@@ -1,0 +1,1104 @@
+import io
+import os
+import sys
+import json
+import time
+import shutil
+import socket
+import platform
+import threading
+import http.client
+import urllib.parse
+from datetime import datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+
+from PyQt5.QtCore import Qt, QObject, pyqtSignal as Signal, QUrl, QTimer
+from PyQt5.QtGui import QPixmap, QDesktopServices, QFont, QIcon
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QFileDialog, QTextEdit, QFrame, QLineEdit,
+    QMessageBox, QInputDialog, QScrollArea
+)
+
+try:
+    import qrcode
+    HAS_QR = True
+except ImportError:
+    HAS_QR = False
+
+PORT = 8000
+DISCOVERY_PORT = 45454
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+    RESOURCE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    RESOURCE_DIR = BASE_DIR
+DEFAULT_SHARED_DIR = os.path.join(BASE_DIR, "Shared_Files")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+ICON_PATH = os.path.join(RESOURCE_DIR, "local_share.svg")
+SELF_ID = f"pc_{socket.gethostname()}"
+os.makedirs(DEFAULT_SHARED_DIR, exist_ok=True)
+
+
+def load_config():
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+                cfg.setdefault("trusted_devices", {})
+                return cfg
+        except Exception:
+            pass
+    return {
+        "device_name": socket.gethostname(),
+        "shared_dir": DEFAULT_SHARED_DIR,
+        "pin": "",
+        "trusted_devices": {}
+    }
+
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def get_local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+    except Exception:
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except Exception:
+            ip = "127.0.0.1"
+    finally:
+        s.close()
+    return ip
+
+
+def format_size(size_bytes):
+    try:
+        size_bytes = float(size_bytes)
+    except Exception:
+        return "0 B"
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if size_bytes < 1024:
+            return f"{size_bytes:.1f} {unit}" if unit != "B" else f"{int(size_bytes)} B"
+        size_bytes /= 1024
+    return f"{size_bytes:.1f} PB"
+
+
+def get_unique_path(directory, filename):
+    safe_name = os.path.basename(filename).strip()
+    if not safe_name or safe_name in (".", ".."):
+        safe_name = "unnamed_file"
+    name, ext = os.path.splitext(safe_name)
+    candidate = safe_name
+    counter = 1
+    while os.path.exists(os.path.join(directory, candidate)):
+        candidate = f"{name} ({counter}){ext}"
+        counter += 1
+    return os.path.join(directory, candidate), candidate
+
+
+def start_udp_broadcast(stop_event, get_name, get_pin):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    while not stop_event.is_set():
+        payload = json.dumps({
+            "id": SELF_ID,
+            "name": get_name(),
+            "os": platform.system(),
+            "port": PORT,
+            "pin_required": bool(get_pin())
+        }, ensure_ascii=False).encode("utf-8")
+        try:
+            sock.sendto(payload, ("255.255.255.255", DISCOVERY_PORT))
+        except Exception:
+            pass
+        stop_event.wait(2)
+    sock.close()
+
+
+def start_udp_listener(stop_event, peers_dict, peers_lock, signals):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except Exception:
+            pass
+    try:
+        sock.bind(("", DISCOVERY_PORT))
+    except Exception:
+        sock.close()
+        return
+    sock.settimeout(1.5)
+    while not stop_event.is_set():
+        try:
+            data, addr = sock.recvfrom(2048)
+            info = json.loads(data.decode("utf-8", errors="ignore"))
+            pid = info.get("id", "")
+            if not pid or pid == SELF_ID:
+                continue
+            with peers_lock:
+                peers_dict[pid] = {
+                    "id": pid,
+                    "name": info.get("name", "Android"),
+                    "os": info.get("os", "Android"),
+                    "ip": addr[0],
+                    "port": int(info.get("port", 8080)),
+                    "pin_required": bool(info.get("pin_required", False)),
+                    "last_seen": time.time()
+                }
+            signals.peers_changed.emit()
+        except socket.timeout:
+            continue
+        except Exception:
+            continue
+    sock.close()
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>نقل الملفات المحلي</title>
+<style>
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+  body { background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
+  .container { max-width: 680px; margin: 0 auto; }
+  h1 { text-align: center; font-size: 1.4rem; margin-bottom: 18px; color: #38bdf8; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 18px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 1.05rem; color: #e2e8f0; }
+  .upload-box { border: 2px dashed #38bdf8; border-radius: 12px; padding: 24px;
+                text-align: center; background: #0f172a; cursor: pointer; display: block; }
+  .upload-box input { display: none; }
+  .btn { background: #3b82f6; color: #fff; border: none; padding: 10px 18px;
+         border-radius: 8px; font-size: 0.9rem; cursor: pointer; text-decoration: none; display: inline-block; }
+  .btn-sec { background: #334155; color: #f8fafc; padding: 7px 12px; font-size: 0.85rem; }
+  .pin-input { width: 100%; background: #0f172a; border: 1px solid #334155; color: #fff;
+               padding: 9px 12px; border-radius: 8px; margin-bottom: 10px; }
+  .progress-wrap { margin-top: 14px; display: none; }
+  .progress-bar-bg { width: 100%; height: 10px; background: #334155; border-radius: 99px; overflow: hidden; }
+  .progress-bar { height: 100%; width: 0%; background: #10b981; transition: width 0.1s; }
+  .status { margin-top: 8px; font-size: 0.85rem; color: #94a3b8; }
+  .file-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .file-list { list-style: none; padding: 0; margin: 0; }
+  .file-item { display: flex; justify-content: space-between; align-items: center; gap: 10px;
+               padding: 11px 0; border-bottom: 1px solid #334155; }
+  .file-item:last-child { border-bottom: none; }
+  .file-name { font-weight: 600; word-break: break-all; font-size: 0.92rem; }
+  .file-size { font-size: 0.78rem; color: #94a3b8; margin-top: 2px; }
+  .empty { text-align: center; color: #64748b; padding: 18px 0; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>نقل الملفات بين الهاتف والكمبيوتر</h1>
+  <div class="card">
+    <input type="password" id="pinInput" class="pin-input" placeholder="رمز PIN (اتركه فارغاً إذا لم يكن هناك رمز)" onchange="loadFiles()">
+    <h2>إرسال ملفات إلى الكمبيوتر</h2>
+    <label class="upload-box">
+      <input type="file" id="fileInput" multiple>
+      <div style="margin-bottom: 10px; font-weight: 600;">اضغط لاختيار ملفات من الهاتف</div>
+      <span class="btn">اختيار الملفات</span>
+    </label>
+    <div class="progress-wrap" id="progressWrap">
+      <div class="progress-bar-bg"><div class="progress-bar" id="progressBar"></div></div>
+      <div class="status" id="statusText"></div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="file-header">
+      <h2 style="margin:0;">ملفات الكمبيوتر (للتحميل)</h2>
+      <button class="btn btn-sec" onclick="loadFiles()">تحديث</button>
+    </div>
+    <ul class="file-list" id="fileList"><li class="empty">جاري التحميل...</li></ul>
+  </div>
+</div>
+<script>
+const fileInput = document.getElementById("fileInput");
+const pinInput = document.getElementById("pinInput");
+const progressWrap = document.getElementById("progressWrap");
+const progressBar = document.getElementById("progressBar");
+const statusText = document.getElementById("statusText");
+const fileList = document.getElementById("fileList");
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+fileInput.addEventListener("change", async () => {
+  const files = Array.from(fileInput.files);
+  if (!files.length) return;
+  progressWrap.style.display = "block";
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    statusText.textContent = `بانتظار موافقة الكمبيوتر على: ${file.name}...`;
+    progressBar.style.width = "0%";
+    try { await uploadSingleFile(file); }
+    catch (code) {
+      statusText.textContent = code === 401 ? "رمز PIN غير صحيح!" : (code === 403 ? "تم رفض الملف من الكمبيوتر." : `فشل رفع: ${file.name}`);
+      return;
+    }
+  }
+  progressBar.style.width = "100%";
+  statusText.textContent = `تم إرسال ${files.length} ملف بنجاح.`;
+  fileInput.value = "";
+  loadFiles();
+});
+
+function uploadSingleFile(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/upload?name=" + encodeURIComponent(file.name), true);
+    if (pinInput.value) xhr.setRequestHeader("X-Pin", pinInput.value);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const p = Math.round((e.loaded / e.total) * 100);
+        progressBar.style.width = p + "%";
+        statusText.textContent = `جاري رفع: ${file.name} (${p}%)`;
+      }
+    };
+    xhr.onload = () => (xhr.status === 200 ? resolve() : reject(xhr.status));
+    xhr.onerror = () => reject(0);
+    xhr.send(file);
+  });
+}
+
+async function loadFiles() {
+  try {
+    const headers = pinInput.value ? {"X-Pin": pinInput.value} : {};
+    const res = await fetch("/api/files", {headers});
+    if (res.status === 401) {
+      fileList.innerHTML = '<li class="empty">أدخل رمز PIN الصحيح بالأعلى لعرض الملفات.</li>';
+      return;
+    }
+    const files = await res.json();
+    if (!files.length) {
+      fileList.innerHTML = '<li class="empty">لا توجد ملفات في المجلد المشترك.</li>';
+      return;
+    }
+    const pinQ = pinInput.value ? "&pin=" + encodeURIComponent(pinInput.value) : "";
+    fileList.innerHTML = files.map(f => `
+      <li class="file-item">
+        <div>
+          <div class="file-name">${escapeHtml(f.name)}</div>
+          <div class="file-size">${escapeHtml(f.size)}</div>
+        </div>
+        <a class="btn" href="/download?name=${encodeURIComponent(f.name)}${pinQ}">تحميل</a>
+      </li>
+    `).join("");
+  } catch {
+    fileList.innerHTML = '<li class="empty">تعذر الاتصال بالكمبيوتر.</li>';
+  }
+}
+loadFiles();
+</script>
+</body>
+</html>
+"""
+
+
+class ServerSignals(QObject):
+    log_message = Signal(str)
+    text_received = Signal(str)
+    peers_changed = Signal()
+    confirm_receive = Signal(object)
+    file_received = Signal(str, str)
+
+
+class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(get_shared_dir, get_pin, is_trusted, signals):
+    class FileTransferHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _check_pin(self, parsed):
+            expected = get_pin()
+            if not expected:
+                return True
+            header_pin = self.headers.get("X-Pin", "")
+            params = urllib.parse.parse_qs(parsed.query)
+            query_pin = params.get("pin", [""])[0]
+            if header_pin == expected or query_pin == expected:
+                return True
+            self.send_error(401, "Invalid PIN")
+            return False
+
+        def _ask_permission(self, sender_id, sender_name, filename, filesize):
+            if sender_id and is_trusted(sender_id):
+                return True
+            ev = threading.Event()
+            req = {
+                "event": ev,
+                "accepted": False,
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "filename": filename,
+                "filesize": filesize
+            }
+            signals.confirm_receive.emit(req)
+            ev.wait(timeout=60)
+            return req["accepted"]
+
+        def do_GET(self):
+            shared_dir = get_shared_dir()
+            parsed = urllib.parse.urlparse(self.path)
+
+            if parsed.path == "/":
+                content = HTML_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+
+            if not self._check_pin(parsed):
+                return
+
+            if parsed.path == "/ask":
+                params = urllib.parse.parse_qs(parsed.query)
+                filename = urllib.parse.unquote(params.get("name", ["ملف"])[0])
+                filesize = int(params.get("size", ["0"])[0] or 0)
+                sender_id = self.headers.get("X-Sender-Id", "")
+                sender_name = urllib.parse.unquote(self.headers.get("X-Sender-Name", "جهاز على الشبكة"))
+                if self._ask_permission(sender_id, sender_name, filename, filesize):
+                    payload = b'{"status":"accepted"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_error(403, "Rejected by user")
+                return
+
+            if parsed.path == "/api/files":
+                items = []
+                if os.path.isdir(shared_dir):
+                    for entry in sorted(os.listdir(shared_dir)):
+                        full_path = os.path.join(shared_dir, entry)
+                        if os.path.isfile(full_path):
+                            items.append({
+                                "name": entry,
+                                "size": format_size(os.path.getsize(full_path))
+                            })
+                payload = json.dumps(items, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            elif parsed.path == "/download":
+                params = urllib.parse.parse_qs(parsed.query)
+                raw_name = params.get("name", [""])[0]
+                safe_name = os.path.basename(urllib.parse.unquote(raw_name))
+                file_path = os.path.join(shared_dir, safe_name)
+
+                if not safe_name or not os.path.isfile(file_path):
+                    self.send_error(404, "File not found")
+                    return
+
+                file_size = os.path.getsize(file_path)
+                encoded_name = urllib.parse.quote(safe_name)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+                self.end_headers()
+
+                try:
+                    with open(file_path, "rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    signals.log_message.emit(f"⬇ تم تحميله للهاتف: {safe_name} ({format_size(file_size)})")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_error(404, "Not found")
+
+        def do_POST(self):
+            shared_dir = get_shared_dir()
+            parsed = urllib.parse.urlparse(self.path)
+            if not self._check_pin(parsed):
+                return
+
+            if parsed.path == "/text":
+                content_length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(content_length).decode("utf-8", errors="replace")
+                signals.text_received.emit(body)
+                response = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+
+            if parsed.path != "/upload":
+                self.send_error(404, "Not found")
+                return
+
+            params = urllib.parse.parse_qs(parsed.query)
+            raw_name = params.get("name", ["uploaded_file"])[0]
+            filename = urllib.parse.unquote(raw_name)
+            content_length = int(self.headers.get("Content-Length", 0))
+
+            # إذا جاء الطلب من المتصفح بدون /ask مسبق، نطلب الإذن هنا
+            if self.headers.get("X-Asked") != "1":
+                sender_id = self.headers.get("X-Sender-Id", "")
+                sender_name = urllib.parse.unquote(self.headers.get("X-Sender-Name", "متصفح الهاتف"))
+                if not self._ask_permission(sender_id, sender_name, filename, content_length):
+                    self.send_error(403, "Rejected")
+                    return
+
+            os.makedirs(shared_dir, exist_ok=True)
+            save_path, saved_name = get_unique_path(shared_dir, filename)
+
+            remaining = content_length
+            with open(save_path, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+
+            signals.log_message.emit(f"⬆ تم استلامه: {saved_name} ({format_size(content_length)})")
+            signals.file_received.emit(save_path, saved_name)
+
+            response = json.dumps({"status": "ok", "filename": saved_name}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    return FileTransferHandler
+
+
+class FileTransferWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg = load_config()
+        self.shared_dir = self.cfg.get("shared_dir", DEFAULT_SHARED_DIR)
+        self.device_name = self.cfg.get("device_name", socket.gethostname())
+        self.pin = self.cfg.get("pin", "")
+        self.trusted_devices = self.cfg.get("trusted_devices", {})
+        self.peer_pins = {}
+
+        self.peers = {}
+        self.peers_lock = threading.Lock()
+
+        self.setWindowTitle("نقل الملفات المحلي — Local Share")
+        if os.path.exists(ICON_PATH):
+            self.setWindowIcon(QIcon(ICON_PATH))
+        self.setMinimumSize(700, 740)
+        self.setLayoutDirection(Qt.RightToLeft)
+
+        self.server = None
+        self.udp_stop = None
+        self.signals = ServerSignals()
+        self.signals.log_message.connect(self.append_log)
+        self.signals.text_received.connect(self.on_text_received)
+        self.signals.peers_changed.connect(self.refresh_peers_ui)
+        self.signals.confirm_receive.connect(self.on_confirm_receive)
+        self.signals.file_received.connect(self.on_file_received)
+        self.last_received_path = None
+
+        self._build_ui()
+        self._apply_styles()
+        self.start_server()
+
+        self.prune_timer = QTimer(self)
+        self.prune_timer.timeout.connect(self.refresh_peers_ui)
+        self.prune_timer.start(4000)
+
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+
+        # Header
+        header_row = QHBoxLayout()
+        title = QLabel("نقل الملفات المحلي — Local Share")
+        title.setObjectName("titleLabel")
+        self.status_badge = QLabel("● متوقف")
+        self.status_badge.setObjectName("badgeStopped")
+        header_row.addWidget(title)
+        header_row.addStretch()
+        header_row.addWidget(self.status_badge)
+        root.addLayout(header_row)
+
+        # Settings Card
+        cfg_card = QFrame()
+        cfg_card.setObjectName("card")
+        cfg_row = QHBoxLayout(cfg_card)
+        cfg_row.setContentsMargins(12, 10, 12, 10)
+        cfg_row.setSpacing(8)
+
+        cfg_row.addWidget(QLabel("اسم الجهاز:"))
+        self.name_input = QLineEdit(self.device_name)
+        cfg_row.addWidget(self.name_input, 2)
+
+        cfg_row.addWidget(QLabel("رمز PIN:"))
+        self.pin_input = QLineEdit(self.pin)
+        self.pin_input.setPlaceholderText("اختياري")
+        self.pin_input.setMaxLength(12)
+        cfg_row.addWidget(self.pin_input, 1)
+
+        save_cfg_btn = QPushButton("حفظ")
+        save_cfg_btn.setObjectName("successBtn")
+        save_cfg_btn.clicked.connect(self.save_settings)
+        cfg_row.addWidget(save_cfg_btn)
+
+        trusted_btn = QPushButton("الأجهزة الموثوقة")
+        trusted_btn.setObjectName("secBtn")
+        trusted_btn.clicked.connect(self.manage_trusted_devices)
+        cfg_row.addWidget(trusted_btn)
+        root.addWidget(cfg_card)
+
+        # Discovered Phones Card
+        peers_card = QFrame()
+        peers_card.setObjectName("card")
+        peers_layout = QVBoxLayout(peers_card)
+        peers_layout.setContentsMargins(12, 10, 12, 10)
+        peers_layout.setSpacing(8)
+
+        p_title = QLabel("الأجهزة المتصلة على الشبكة (إرسال مباشر)")
+        p_title.setObjectName("sectionTitle")
+        peers_layout.addWidget(p_title)
+
+        self.peers_scroll = QScrollArea()
+        self.peers_scroll.setWidgetResizable(True)
+        self.peers_scroll.setMaximumHeight(145)
+        self.peers_scroll.setFrameShape(QFrame.NoFrame)
+        self.peers_container = QWidget()
+        self.peers_vbox = QVBoxLayout(self.peers_container)
+        self.peers_vbox.setContentsMargins(0, 0, 0, 0)
+        self.peers_vbox.setSpacing(6)
+        self.peers_scroll.setWidget(self.peers_container)
+        peers_layout.addWidget(self.peers_scroll)
+        root.addWidget(peers_card)
+
+        # Connection & Shared Folder Card
+        conn_card = QFrame()
+        conn_card.setObjectName("card")
+        conn_layout = QHBoxLayout(conn_card)
+        conn_layout.setContentsMargins(12, 12, 12, 12)
+        conn_layout.setSpacing(12)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(8)
+
+        url_row = QHBoxLayout()
+        self.url_input = QLineEdit()
+        self.url_input.setReadOnly(True)
+        self.url_input.setLayoutDirection(Qt.LeftToRight)
+        copy_btn = QPushButton("نسخ الرابط")
+        copy_btn.setObjectName("secBtn")
+        copy_btn.clicked.connect(self.copy_url)
+        url_row.addWidget(self.url_input, 1)
+        url_row.addWidget(copy_btn)
+        info_col.addLayout(url_row)
+
+        folder_row = QHBoxLayout()
+        self.folder_input = QLineEdit(self.shared_dir)
+        self.folder_input.setReadOnly(True)
+        self.folder_input.setLayoutDirection(Qt.LeftToRight)
+        change_btn = QPushButton("تغيير")
+        change_btn.setObjectName("secBtn")
+        change_btn.clicked.connect(self.choose_folder)
+        open_btn = QPushButton("فتح")
+        open_btn.setObjectName("secBtn")
+        open_btn.clicked.connect(self.open_folder)
+        folder_row.addWidget(self.folder_input, 1)
+        folder_row.addWidget(change_btn)
+        folder_row.addWidget(open_btn)
+        info_col.addLayout(folder_row)
+
+        btn_row = QHBoxLayout()
+        add_btn = QPushButton("📤 إضافة ملفات للمجلد المشترك")
+        add_btn.setObjectName("primaryBtn")
+        add_btn.clicked.connect(self.add_files_to_share)
+        self.toggle_btn = QPushButton("إيقاف الخادم")
+        self.toggle_btn.setObjectName("dangerBtn")
+        self.toggle_btn.clicked.connect(self.toggle_server)
+        btn_row.addWidget(add_btn, 1)
+        btn_row.addWidget(self.toggle_btn)
+        info_col.addLayout(btn_row)
+
+        self.qr_label = QLabel()
+        self.qr_label.setFixedSize(124, 124)
+        self.qr_label.setAlignment(Qt.AlignCenter)
+        self.qr_label.setObjectName("qrBox")
+
+        conn_layout.addLayout(info_col, 1)
+        conn_layout.addWidget(self.qr_label)
+        root.addWidget(conn_card)
+
+        # Recent Received File Card
+        self.recent_file_card = QFrame()
+        self.recent_file_card.setObjectName("card")
+        recent_row = QHBoxLayout(self.recent_file_card)
+        recent_row.setContentsMargins(12, 8, 12, 8)
+        self.recent_file_lbl = QLabel("")
+        self.recent_file_lbl.setStyleSheet("font-weight: bold; color: #34d399;")
+        open_recent_btn = QPushButton("📂 فتح الملف الآن")
+        open_recent_btn.setObjectName("successBtn")
+        open_recent_btn.clicked.connect(self.open_recent_file)
+        recent_row.addWidget(self.recent_file_lbl, 1)
+        recent_row.addWidget(open_recent_btn)
+        self.recent_file_card.hide()
+        root.addWidget(self.recent_file_card)
+
+        # Activity Log Card
+        log_card = QFrame()
+        log_card.setObjectName("card")
+        log_layout = QVBoxLayout(log_card)
+        log_layout.setContentsMargins(12, 10, 12, 10)
+        log_layout.setSpacing(6)
+
+        log_header = QHBoxLayout()
+        l_title = QLabel("سجل النشاط")
+        l_title.setObjectName("sectionTitle")
+        clear_btn = QPushButton("مسح السجل")
+        clear_btn.setObjectName("secBtn")
+        clear_btn.clicked.connect(lambda: self.log_box.clear())
+        log_header.addWidget(l_title)
+        log_header.addStretch()
+        log_header.addWidget(clear_btn)
+        log_layout.addLayout(log_header)
+
+        self.log_box = QTextEdit()
+        self.log_box.setReadOnly(True)
+        log_layout.addWidget(self.log_box)
+        root.addWidget(log_card, 1)
+
+        self.refresh_peers_ui()
+
+    def _apply_styles(self):
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #0f172a;
+                color: #f8fafc;
+                font-family: "Segoe UI", "Noto Sans Arabic", sans-serif;
+                font-size: 13px;
+            }
+            #titleLabel { font-size: 19px; font-weight: bold; color: #38bdf8; }
+            #sectionTitle { font-size: 13px; font-weight: bold; color: #e2e8f0; }
+            #mutedLabel { color: #94a3b8; }
+            #card { background-color: #1e293b; border: 1px solid #334155; border-radius: 12px; }
+            #peerRow { background-color: #0f172a; border: 1px solid #334155; border-radius: 9px; }
+            #badgeRunning {
+                background-color: #064e3b; color: #34d399;
+                padding: 5px 12px; border-radius: 12px; font-weight: bold;
+            }
+            #badgeStopped {
+                background-color: #450a0a; color: #f87171;
+                padding: 5px 12px; border-radius: 12px; font-weight: bold;
+            }
+            #qrBox { background-color: #ffffff; border-radius: 10px; color: #0f172a; padding: 4px; }
+            QLineEdit, QTextEdit {
+                background-color: #0f172a; border: 1px solid #334155;
+                border-radius: 8px; padding: 6px 10px; color: #f1f5f9;
+            }
+            QPushButton { border: none; border-radius: 8px; padding: 7px 12px; font-weight: bold; }
+            #primaryBtn { background-color: #3b82f6; color: #ffffff; }
+            #primaryBtn:hover { background-color: #2563eb; }
+            #successBtn { background-color: #10b981; color: #ffffff; }
+            #successBtn:hover { background-color: #059669; }
+            #dangerBtn { background-color: #ef4444; color: #ffffff; }
+            #dangerBtn:hover { background-color: #dc2626; }
+            #secBtn { background-color: #334155; color: #f8fafc; }
+            #secBtn:hover { background-color: #475569; }
+        """)
+
+    def on_confirm_receive(self, req):
+        box = QMessageBox(self)
+        box.setWindowTitle("طلب استلام ملف")
+        box.setText(
+            f"الجهاز «{req['sender_name']}» يريد إرسال الملف:\n\n"
+            f"📄 {req['filename']}\n"
+            f"📦 الحجم: {format_size(req['filesize'])}"
+        )
+        btn_accept = box.addButton("قبول", QMessageBox.AcceptRole)
+        btn_always = None
+        if req["sender_id"]:
+            btn_always = box.addButton("قبول دائماً من هذا الجهاز", QMessageBox.ActionRole)
+        box.addButton("رفض", QMessageBox.RejectRole)
+        box.exec_()
+
+        clicked = box.clickedButton()
+        if clicked == btn_accept:
+            req["accepted"] = True
+        elif btn_always is not None and clicked == btn_always:
+            req["accepted"] = True
+            self.trusted_devices[req["sender_id"]] = req["sender_name"]
+            self.cfg["trusted_devices"] = self.trusted_devices
+            save_config(self.cfg)
+            self.append_log(f"★ تم إضافة «{req['sender_name']}» إلى الأجهزة الموثوقة (استلام تلقائي).")
+        else:
+            req["accepted"] = False
+            self.append_log(f"✖ تم رفض استلام «{req['filename']}» من {req['sender_name']}.")
+        req["event"].set()
+
+    def manage_trusted_devices(self):
+        if not self.trusted_devices:
+            QMessageBox.information(self, "الأجهزة الموثوقة", "لا توجد أجهزة موثوقة حالياً.")
+            return
+        items = [f"{name}  ({did})" for did, name in self.trusted_devices.items()]
+        keys = list(self.trusted_devices.keys())
+        choice, ok = QInputDialog.getItem(
+            self, "الأجهزة الموثوقة", "اختر جهازاً لإزالته من قائمة القبول التلقائي:", items, 0, False
+        )
+        if ok and choice:
+            idx = items.index(choice)
+            removed_name = self.trusted_devices.pop(keys[idx], "")
+            self.cfg["trusted_devices"] = self.trusted_devices
+            save_config(self.cfg)
+            self.append_log(f"🗑 تم إزالة «{removed_name}» من الأجهزة الموثوقة.")
+
+    def _get_peer_pin(self, peer):
+        if not peer.get("pin_required"):
+            return ""
+        pid = peer["id"]
+        if pid in self.peer_pins:
+            return self.peer_pins[pid]
+        pin, ok = QInputDialog.getText(
+            self,
+            "رمز PIN مطلوب",
+            f"الجهاز «{peer['name']}» محمي برمز PIN.\nأدخل الرمز للمتابعة:",
+            QLineEdit.Password
+        )
+        if not ok or not pin.strip():
+            return None
+        self.peer_pins[pid] = pin.strip()
+        return self.peer_pins[pid]
+
+    def save_settings(self):
+        new_name = self.name_input.text().strip() or socket.gethostname()
+        new_pin = self.pin_input.text().strip()
+        self.device_name = new_name
+        self.pin = new_pin
+        self.cfg["device_name"] = new_name
+        self.cfg["pin"] = new_pin
+        save_config(self.cfg)
+        pin_msg = "مفعّل 🔒" if new_pin else "غير مفعّل"
+        self.append_log(f"✓ تم الحفظ — الاسم: {new_name} | رمز PIN: {pin_msg}")
+
+    def refresh_peers_ui(self):
+        now = time.time()
+        with self.peers_lock:
+            stale = [k for k, v in self.peers.items() if now - v["last_seen"] > 8]
+            for k in stale:
+                del self.peers[k]
+            active = list(self.peers.values())
+
+        while self.peers_vbox.count():
+            item = self.peers_vbox.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        if not active:
+            lbl = QLabel("جاري البحث عن الهواتف على نفس الشبكة... (افتح تطبيق Local Share على الهاتف)")
+            lbl.setObjectName("mutedLabel")
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setStyleSheet("padding: 16px; color: #64748b;")
+            self.peers_vbox.addWidget(lbl)
+            return
+
+        for peer in active:
+            row_frame = QFrame()
+            row_frame.setObjectName("peerRow")
+            row_layout = QHBoxLayout(row_frame)
+            row_layout.setContentsMargins(10, 8, 10, 8)
+
+            lock_icon = " 🔒" if peer.get("pin_required") else ""
+            info_lbl = QLabel(f"📱  {peer['name']}{lock_icon}   ({peer['os']} • {peer['ip']})")
+            info_lbl.setStyleSheet("font-weight: bold; background: transparent;")
+
+            btn_file = QPushButton("إرسال ملف")
+            btn_file.setObjectName("primaryBtn")
+            btn_file.clicked.connect(lambda _, p=peer: self.push_files_to_peer(p))
+
+            btn_text = QPushButton("إرسال نص")
+            btn_text.setObjectName("successBtn")
+            btn_text.clicked.connect(lambda _, p=peer: self.push_text_to_peer(p))
+
+            row_layout.addWidget(info_lbl, 1)
+            row_layout.addWidget(btn_file)
+            row_layout.addWidget(btn_text)
+            self.peers_vbox.addWidget(row_frame)
+
+    def push_files_to_peer(self, peer):
+        pin = self._get_peer_pin(peer)
+        if pin is None:
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, f"اختر ملفات لإرسالها إلى {peer['name']}")
+        if not files:
+            return
+        threading.Thread(target=self._send_files_worker, args=(peer, files, pin), daemon=True).start()
+
+    def _send_files_worker(self, peer, files, pin):
+        enc_sender = urllib.parse.quote(self.device_name)
+        for file_path in files:
+            filename = os.path.basename(file_path)
+            file_size = os.path.getsize(file_path)
+            self.signals.log_message.emit(f"⏳ بانتظار موافقة {peer['name']} على: {filename}...")
+            try:
+                # 1. طلب الإذن أولاً
+                ask_conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=65)
+                ask_headers = {"X-Sender-Id": SELF_ID, "X-Sender-Name": enc_sender}
+                if pin:
+                    ask_headers["X-Pin"] = pin
+                ask_conn.request(
+                    "GET",
+                    f"/ask?name={urllib.parse.quote(filename)}&size={file_size}",
+                    headers=ask_headers
+                )
+                ask_resp = ask_conn.getresponse()
+                ask_code = ask_resp.status
+                ask_resp.read()
+                ask_conn.close()
+
+                if ask_code == 401:
+                    self.peer_pins.pop(peer["id"], None)
+                    self.signals.log_message.emit(f"🔒 رمز PIN غير صحيح لجهاز {peer['name']}. أعد المحاولة.")
+                    return
+                if ask_code == 403:
+                    self.signals.log_message.emit(f"✖ رفض {peer['name']} استلام «{filename}».")
+                    continue
+                if ask_code != 200:
+                    self.signals.log_message.emit(f"✗ تعذر الإرسال إلى {peer['name']} (رمز {ask_code})")
+                    continue
+
+                # 2. إرسال الملف بعد الموافقة
+                conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=60)
+                conn.putrequest("POST", f"/upload?name={urllib.parse.quote(filename)}")
+                conn.putheader("Content-Length", str(file_size))
+                conn.putheader("X-Sender-Id", SELF_ID)
+                conn.putheader("X-Sender-Name", enc_sender)
+                conn.putheader("X-Asked", "1")
+                if pin:
+                    conn.putheader("X-Pin", pin)
+                conn.endheaders()
+                with open(file_path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                resp = conn.getresponse()
+                code = resp.status
+                resp.read()
+                conn.close()
+                if code == 200:
+                    self.signals.log_message.emit(f"✓ تم إرسال \"{filename}\" ({format_size(file_size)}) إلى {peer['name']}")
+                else:
+                    self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']} (رمز {code})")
+            except Exception as e:
+                self.signals.log_message.emit(f"✗ خطأ أثناء الإرسال إلى {peer['name']}: {e}")
+
+    def push_text_to_peer(self, peer):
+        pin = self._get_peer_pin(peer)
+        if pin is None:
+            return
+        text, ok = QInputDialog.getMultiLineText(
+            self, f"إرسال نص إلى {peer['name']}", "اكتب أو الصق النص أو الرابط:"
+        )
+        if not ok or not text.strip():
+            return
+        threading.Thread(target=self._send_text_worker, args=(peer, text.strip(), pin), daemon=True).start()
+
+    def _send_text_worker(self, peer, text, pin):
+        try:
+            data = text.encode("utf-8")
+            conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=15)
+            headers = {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Length": str(len(data)),
+                "X-Sender-Id": SELF_ID,
+                "X-Sender-Name": urllib.parse.quote(self.device_name)
+            }
+            if pin:
+                headers["X-Pin"] = pin
+            conn.request("POST", "/text", body=data, headers=headers)
+            resp = conn.getresponse()
+            code = resp.status
+            resp.read()
+            conn.close()
+            if code == 200:
+                self.signals.log_message.emit(f"💬 تم إرسال النص إلى {peer['name']} ✓")
+            elif code == 401:
+                self.peer_pins.pop(peer["id"], None)
+                self.signals.log_message.emit(f"🔒 رمز PIN غير صحيح لجهاز {peer['name']}. أعد المحاولة.")
+            else:
+                self.signals.log_message.emit(f"✗ فشل إرسال النص (رمز {code})")
+        except Exception as e:
+            self.signals.log_message.emit(f"✗ خطأ أثناء إرسال النص: {e}")
+
+    def add_files_to_share(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "اختر ملفات لإضافتها للمجلد المشترك")
+        if not files:
+            return
+        os.makedirs(self.shared_dir, exist_ok=True)
+        copied = 0
+        for src in files:
+            try:
+                dst, _ = get_unique_path(self.shared_dir, os.path.basename(src))
+                shutil.copy2(src, dst)
+                copied += 1
+            except Exception as e:
+                self.append_log(f"✗ تعذر نسخ {os.path.basename(src)}: {e}")
+        if copied:
+            self.append_log(f"📤 تم إضافة {copied} ملف إلى المجلد المشترك.")
+
+    def update_qr(self, url):
+        if not HAS_QR:
+            self.qr_label.setText("ثبّت qrcode")
+            return
+        qr = qrcode.QRCode(box_size=4, border=2)
+        qr.add_data(url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        pix = QPixmap()
+        pix.loadFromData(buf.getvalue())
+        self.qr_label.setPixmap(pix.scaled(114, 114, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def start_server(self):
+        if self.server is not None:
+            return
+        try:
+            handler = make_handler(
+                lambda: self.shared_dir,
+                lambda: self.pin,
+                lambda sid: sid in self.trusted_devices,
+                self.signals
+            )
+            self.server = ThreadedHTTPServer(("0.0.0.0", PORT), handler)
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+            self.udp_stop = threading.Event()
+            threading.Thread(
+                target=start_udp_broadcast,
+                args=(self.udp_stop, lambda: self.device_name, lambda: self.pin),
+                daemon=True
+            ).start()
+            threading.Thread(
+                target=start_udp_listener,
+                args=(self.udp_stop, self.peers, self.peers_lock, self.signals),
+                daemon=True
+            ).start()
+
+            url = f"http://{get_local_ip()}:{PORT}"
+            self.url_input.setText(url)
+            self.update_qr(url)
+
+            self.status_badge.setText("● يعمل الآن")
+            self.status_badge.setObjectName("badgeRunning")
+            self.toggle_btn.setText("إيقاف الخادم")
+            self.toggle_btn.setObjectName("dangerBtn")
+            self._refresh_widget_styles()
+            self.append_log(f"✓ يعمل الآن باسم ({self.device_name}) على: {url}")
+        except OSError as e:
+            QMessageBox.critical(self, "خطأ في التشغيل", f"تعذر تشغيل الخادم على المنفذ {PORT}:\n{e}")
+
+    def stop_server(self):
+        if self.udp_stop:
+            self.udp_stop.set()
+            self.udp_stop = None
+        if self.server is None:
+            return
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = None
+
+        self.status_badge.setText("● متوقف")
+        self.status_badge.setObjectName("badgeStopped")
+        self.toggle_btn.setText("تشغيل الخادم")
+        self.toggle_btn.setObjectName("primaryBtn")
+        self._refresh_widget_styles()
+        self.append_log("■ تم إيقاف الخادم.")
+
+    def toggle_server(self):
+        if self.server is None:
+            self.start_server()
+        else:
+            self.stop_server()
+
+    def _refresh_widget_styles(self):
+        for w in (self.status_badge, self.toggle_btn):
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def copy_url(self):
+        QApplication.clipboard().setText(self.url_input.text())
+        self.append_log("📋 تم نسخ الرابط إلى الحافظة.")
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "اختر المجلد المشترك", self.shared_dir)
+        if folder:
+            self.shared_dir = folder
+            self.cfg["shared_dir"] = folder
+            save_config(self.cfg)
+            self.folder_input.setText(folder)
+            self.append_log(f"📁 تم تغيير المجلد المشترك إلى: {folder}")
+
+    def open_folder(self):
+        os.makedirs(self.shared_dir, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.shared_dir))
+
+    def on_file_received(self, path, name):
+        self.last_received_path = path
+        self.recent_file_lbl.setText(f"📄 آخر ملف مستلم: {name}")
+        self.recent_file_card.show()
+
+    def open_recent_file(self):
+        if self.last_received_path and os.path.exists(self.last_received_path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.last_received_path))
+
+    def on_text_received(self, text):
+        QApplication.clipboard().setText(text)
+        self.append_log(f"💬 نص مستلم (تم نسخه للحافظة):\n{text}")
+
+    def append_log(self, msg):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_box.append(f"[{ts}] {msg}")
+
+    def closeEvent(self, event):
+        self.stop_server()
+        event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setFont(QFont("Noto Sans Arabic", 10))
+    window = FileTransferWindow()
+    window.show()
+    sys.exit(app.exec())
