@@ -30,7 +30,7 @@ except ImportError:
     HAS_QR = False
 
 PORT = 8000
-PC_BUILD = 1
+PC_BUILD = 5
 GITHUB_REPO = "saidnassr/local_share_android"
 DISCOVERY_PORT = 45454
 if getattr(sys, "frozen", False):
@@ -329,7 +329,7 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(get_shared_dir, get_pin, is_trusted, signals):
+def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
     class FileTransferHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
@@ -345,6 +345,25 @@ def make_handler(get_shared_dir, get_pin, is_trusted, signals):
                 return True
             self.send_error(401, "Invalid PIN")
             return False
+
+        def _ask_browse_permission(self):
+            sender_id = self.headers.get("X-Sender-Id", "")
+            sender_name = urllib.parse.unquote(self.headers.get("X-Sender-Name", f"جهاز ({self.client_address[0]})"))
+            browse_key = sender_id or self.client_address[0]
+            if (sender_id and is_trusted(sender_id)) or (browse_key in browse_approved):
+                return True
+            ev = threading.Event()
+            req = {
+                "action": "browse",
+                "event": ev,
+                "accepted": False,
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "browse_key": browse_key
+            }
+            signals.confirm_receive.emit(req)
+            ev.wait(timeout=60)
+            return req["accepted"]
 
         def _ask_permission(self, sender_id, sender_name, filename, filesize):
             if sender_id and is_trusted(sender_id):
@@ -396,6 +415,9 @@ def make_handler(get_shared_dir, get_pin, is_trusted, signals):
                 return
 
             if parsed.path == "/api/files":
+                if not self._ask_browse_permission():
+                    self.send_error(403, "Browse rejected by PC")
+                    return
                 items = []
                 if os.path.isdir(shared_dir):
                     for entry in sorted(os.listdir(shared_dir)):
@@ -413,6 +435,9 @@ def make_handler(get_shared_dir, get_pin, is_trusted, signals):
                 self.wfile.write(payload)
 
             elif parsed.path == "/download":
+                if not self._ask_browse_permission():
+                    self.send_error(403, "Download rejected by PC")
+                    return
                 params = urllib.parse.parse_qs(parsed.query)
                 raw_name = params.get("name", [""])[0]
                 safe_name = os.path.basename(urllib.parse.unquote(raw_name))
@@ -511,6 +536,7 @@ class FileTransferWindow(QMainWindow):
         self.device_name = self.cfg.get("device_name", socket.gethostname())
         self.pin = self.cfg.get("pin", "")
         self.trusted_devices = self.cfg.get("trusted_devices", {})
+        self.browse_approved = set()
         self.peer_pins = {}
 
         self.peers = {}
@@ -750,6 +776,38 @@ class FileTransferWindow(QMainWindow):
         """)
 
     def on_confirm_receive(self, req):
+        if req.get("action") == "browse":
+            box = QMessageBox(self)
+            box.setWindowTitle("طلب تصفح ملفات الكمبيوتر")
+            box.setText(
+                f"الجهاز «{req['sender_name']}» يطلب الدخول إلى المجلد المشترك وتصفح ملفاتك.\n\n"
+                f"هل تسمح له بذلك؟"
+            )
+            btn_allow = box.addButton("سماح لهذه الجلسة", QMessageBox.AcceptRole)
+            btn_always = None
+            if req["sender_id"]:
+                btn_always = box.addButton("سماح دائماً (موثوق)", QMessageBox.ActionRole)
+            box.addButton("رفض", QMessageBox.RejectRole)
+            box.exec_()
+
+            clicked = box.clickedButton()
+            if clicked == btn_allow:
+                req["accepted"] = True
+                self.browse_approved.add(req["browse_key"])
+                self.append_log(f"✓ تم السماح لـ «{req['sender_name']}» بتصفح المجلد لهذه الجلسة.")
+            elif btn_always is not None and clicked == btn_always:
+                req["accepted"] = True
+                self.browse_approved.add(req["browse_key"])
+                self.trusted_devices[req["sender_id"]] = req["sender_name"]
+                self.cfg["trusted_devices"] = self.trusted_devices
+                save_config(self.cfg)
+                self.append_log(f"★ تم إضافة «{req['sender_name']}» للأجهزة الموثوقة.")
+            else:
+                req["accepted"] = False
+                self.append_log(f"✖ تم رفض طلب تصفح الملفات من «{req['sender_name']}».")
+            req["event"].set()
+            return
+
         box = QMessageBox(self)
         box.setWindowTitle("طلب استلام ملف")
         box.setText(
@@ -1012,6 +1070,7 @@ class FileTransferWindow(QMainWindow):
                 lambda: self.shared_dir,
                 lambda: self.pin,
                 lambda sid: sid in self.trusted_devices,
+                self.browse_approved,
                 self.signals
             )
             self.server = ThreadedHTTPServer(("0.0.0.0", PORT), handler)

@@ -542,14 +542,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fetchPeerFiles(peer: Peer, pin: String) {
-        appendLog("📂 جاري جلب قائمة الملفات من ${peer.name}...")
+        appendLog("⏳ بانتظار موافقة ${peer.name} على تصفح الملفات...")
         thread {
             try {
                 val url = URL("http://${peer.ip}:${peer.port}/api/files")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8000
-                    readTimeout = 8000
+                    readTimeout = 65000
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", URLEncoder.encode(deviceName, "UTF-8"))
                     if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                 }
                 val code = conn.responseCode
@@ -557,6 +559,11 @@ class MainActivity : AppCompatActivity() {
                     conn.disconnect()
                     peerPins.remove(peer.id)
                     appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
+                    return@thread
+                }
+                if (code == 403) {
+                    conn.disconnect()
+                    appendLog("✖ رفض ${peer.name} السماح بتصفح الملفات.")
                     return@thread
                 }
                 if (code != 200) {
@@ -607,6 +614,8 @@ class MainActivity : AppCompatActivity() {
                 val url = URL("http://${peer.ip}:${peer.port}/download?name=$encoded")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", URLEncoder.encode(deviceName, "UTF-8"))
                     if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                 }
                 if (conn.responseCode != 200) {
