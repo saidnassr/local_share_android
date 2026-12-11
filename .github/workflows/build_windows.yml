@@ -13,17 +13,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.8'
           architecture: 'x86'
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyqt5 qrcode pillow pyinstaller
+          pip install pyqt5 qrcode pillow pyinstaller==5.13.2
       - name: Build LocalShare.exe
         working-directory: pc
         run: |
           pyinstaller --noconfirm --onefile --windowed --name LocalShare --add-data "local_share.svg;." file_transfer_gui.py
       - uses: actions/upload-artifact@v4
         with:
-          name: LocalShare-Windows-32bit-EXE
+          name: LocalShare-Windows-Win7-32bit-EXE
           path: pc/dist/LocalShare.exe
