@@ -427,7 +427,7 @@ def make_handler(get_shared_dir, get_pin, is_trusted, signals):
                 try:
                     with open(file_path, "rb") as f:
                         while True:
-                            chunk = f.read(65536)
+                            chunk = f.read(524288)
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
@@ -478,7 +478,7 @@ def make_handler(get_shared_dir, get_pin, is_trusted, signals):
             remaining = content_length
             with open(save_path, "wb") as f:
                 while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
+                    chunk = self.rfile.read(min(524288, remaining))
                     if not chunk:
                         break
                     f.write(chunk)
@@ -908,7 +908,7 @@ class FileTransferWindow(QMainWindow):
                 conn.endheaders()
                 with open(file_path, "rb") as f:
                     while True:
-                        chunk = f.read(65536)
+                        chunk = f.read(524288)
                         if not chunk:
                             break
                         conn.send(chunk)

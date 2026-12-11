@@ -645,7 +645,7 @@ class MainActivity : AppCompatActivity() {
         onProgress: ((Int) -> Unit)? = null
     ): Uri {
         val safeName = fileName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "file_${System.currentTimeMillis()}" }
-        val buffer = ByteArray(65536)
+        val buffer = ByteArray(524288)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -972,10 +972,10 @@ class MainActivity : AppCompatActivity() {
                         setRequestProperty("X-Sender-Name", encSender)
                         setRequestProperty("X-Asked", "1")
                         if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
-                        if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(65536)
+                        if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(524288)
                     }
                     var sent = 0L
-                    val buffer = ByteArray(65536)
+                    val buffer = ByteArray(524288)
                     contentResolver.openInputStream(uri)?.use { input ->
                         conn.outputStream.use { output ->
                             var bytesRead: Int
@@ -1193,7 +1193,7 @@ class MainActivity : AppCompatActivity() {
                 val apkFile = File(cacheDir, "update.apk")
                 conn.inputStream.use { input ->
                     FileOutputStream(apkFile).use { output ->
-                        val buf = ByteArray(65536)
+                        val buf = ByteArray(524288)
                         var copied = 0L
                         var n: Int
                         while (input.read(buf).also { n = it } != -1) {
