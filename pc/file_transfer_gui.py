@@ -9,6 +9,8 @@ import platform
 import threading
 import http.client
 import urllib.parse
+import urllib.request
+import subprocess
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -28,6 +30,8 @@ except ImportError:
     HAS_QR = False
 
 PORT = 8000
+PC_BUILD = 1
+GITHUB_REPO = "saidnassr/local_share_android"
 DISCOVERY_PORT = 45454
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -316,6 +320,8 @@ class ServerSignals(QObject):
     peers_changed = Signal()
     confirm_receive = Signal(object)
     file_received = Signal(str, str)
+    update_available = Signal(int, str)
+    update_status = Signal(str)
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
@@ -524,6 +530,8 @@ class FileTransferWindow(QMainWindow):
         self.signals.peers_changed.connect(self.refresh_peers_ui)
         self.signals.confirm_receive.connect(self.on_confirm_receive)
         self.signals.file_received.connect(self.on_file_received)
+        self.signals.update_available.connect(self.on_update_available)
+        self.signals.update_status.connect(self.on_update_status)
         self.last_received_path = None
 
         self._build_ui()
@@ -578,6 +586,11 @@ class FileTransferWindow(QMainWindow):
         trusted_btn.setObjectName("secBtn")
         trusted_btn.clicked.connect(self.manage_trusted_devices)
         cfg_row.addWidget(trusted_btn)
+
+        update_btn = QPushButton("🔄 تحديث")
+        update_btn.setObjectName("primaryBtn")
+        update_btn.clicked.connect(self.check_for_updates)
+        cfg_row.addWidget(update_btn)
         root.addWidget(cfg_card)
 
         # Discovered Phones Card
@@ -1090,6 +1103,92 @@ class FileTransferWindow(QMainWindow):
     def append_log(self, msg):
         ts = datetime.now().strftime("%H:%M:%S")
         self.log_box.append(f"[{ts}] {msg}")
+
+    def check_for_updates(self):
+        self.append_log("🔄 جاري البحث عن تحديثات لبرنامج الكمبيوتر...")
+        threading.Thread(target=self._check_updates_worker, daemon=True).start()
+
+    def _check_updates_worker(self):
+        try:
+            url = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
+            req = urllib.request.Request(
+                url,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "LocalShare-PC"}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                releases = json.loads(resp.read().decode("utf-8"))
+
+            target_asset = "LocalShare.exe" if getattr(sys, "frozen", False) else "file_transfer_gui.py"
+            latest_build = 0
+            download_url = ""
+
+            for rel in releases:
+                tag = rel.get("tag_name", "")
+                if tag.startswith("pc-build-"):
+                    try:
+                        bnum = int(tag.replace("pc-build-", ""))
+                    except ValueError:
+                        continue
+                    if bnum > latest_build:
+                        for asset in rel.get("assets", []):
+                            if asset.get("name") == target_asset:
+                                latest_build = bnum
+                                download_url = asset.get("browser_download_url", "")
+                                break
+
+            if latest_build > PC_BUILD and download_url:
+                self.signals.update_available.emit(latest_build, download_url)
+            else:
+                self.signals.update_status.emit(f"أنت تستخدم أحدث إصدار من البرنامج (البناء رقم {PC_BUILD}) ✓")
+        except Exception as e:
+            self.signals.update_status.emit(f"تعذر التحقق من التحديثات:\n{e}")
+
+    def on_update_status(self, msg):
+        self.append_log(f"ℹ {msg}")
+        QMessageBox.information(self, "تحديث البرنامج", msg)
+
+    def on_update_available(self, new_build, download_url):
+        reply = QMessageBox.question(
+            self,
+            "يتوفر تحديث جديد 🎉",
+            f"الإصدار الحالي: {PC_BUILD}\nالإصدار الجديد: {new_build}\n\nهل تريد تحميل التحديث وتثبيته الآن؟",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self.append_log(f"⬇ جاري تحميل التحديث (البناء {new_build})...")
+            threading.Thread(target=self._download_and_apply_update, args=(download_url,), daemon=True).start()
+
+    def _download_and_apply_update(self, download_url):
+        try:
+            req = urllib.request.Request(download_url, headers={"User-Agent": "LocalShare-PC"})
+            if getattr(sys, "frozen", False):
+                # تحديث نسخة Windows EXE
+                exe_path = sys.executable
+                new_exe = exe_path + ".new"
+                with urllib.request.urlopen(req, timeout=60) as resp, open(new_exe, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                bat_path = os.path.join(BASE_DIR, "update_localshare.bat")
+                with open(bat_path, "w", encoding="utf-8") as bat:
+                    bat.write(
+                        f'@echo off\n'
+                        f'timeout /t 2 /nobreak > nul\n'
+                        f'move /y "{new_exe}" "{exe_path}"\n'
+                        f'start "" "{exe_path}"\n'
+                        f'del "%~f0"\n'
+                    )
+                subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+                os._exit(0)
+            else:
+                # تحديث نسخة Linux Python
+                script_path = os.path.abspath(__file__)
+                tmp_path = script_path + ".new"
+                with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                os.replace(tmp_path, script_path)
+                self.signals.log_message.emit("✓ تم التحديث بنجاح! جاري إعادة تشغيل البرنامج...")
+                os.execv(sys.executable, [sys.executable, script_path])
+        except Exception as e:
+            self.signals.update_status.emit(f"فشل تحميل التحديث:\n{e}")
 
     def closeEvent(self, event):
         self.stop_server()
