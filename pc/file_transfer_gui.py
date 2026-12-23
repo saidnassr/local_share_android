@@ -5,6 +5,7 @@ import json
 import time
 import shutil
 import socket
+import struct
 import platform
 import threading
 import http.client
@@ -321,6 +322,7 @@ class ServerSignals(QObject):
     confirm_receive = Signal(object)
     file_received = Signal(str, str)
     transfer_progress = Signal(str, int)
+    remote_cancel = Signal()
     update_available = Signal(int, str)
     update_status = Signal(str)
 
@@ -349,21 +351,75 @@ def unregister_active_socket(sock):
         ACTIVE_SOCKETS.discard(sock)
 
 
+ACTIVE_PEER = {}
+ACTIVE_PEER_LOCK = threading.Lock()
+
+
+def set_active_peer(ip, port, pin=""):
+    with ACTIVE_PEER_LOCK:
+        ACTIVE_PEER.clear()
+        if ip and port:
+            ACTIVE_PEER["ip"] = str(ip)
+            ACTIVE_PEER["port"] = int(port)
+            ACTIVE_PEER["pin"] = pin or ""
+
+
+def clear_active_peer():
+    with ACTIVE_PEER_LOCK:
+        ACTIVE_PEER.clear()
+
+
+def is_cancel_authorized(client_ip):
+    with ACTIVE_PEER_LOCK:
+        return bool(ACTIVE_PEER) and ACTIVE_PEER.get("ip") == str(client_ip)
+
+
+def close_socket_immediately(s):
+    if s is None:
+        return
+    try:
+        linger = struct.pack("HH", 1, 0) if sys.platform.startswith("win") else struct.pack("ii", 1, 0)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    except Exception:
+        pass
+    try:
+        s.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        s.close()
+    except Exception:
+        pass
+
+
+def send_remote_cancel():
+    with ACTIVE_PEER_LOCK:
+        peer = dict(ACTIVE_PEER) if ACTIVE_PEER else None
+    if not peer or not peer.get("ip") or not peer.get("port"):
+        return
+
+    def _notify():
+        try:
+            url = f"http://{peer['ip']}:{peer['port']}/cancel"
+            headers = {}
+            if peer.get("pin"):
+                headers["X-Pin"] = peer["pin"]
+            req = urllib.request.Request(url, data=b"", method="POST", headers=headers)
+            with urllib.request.urlopen(req, timeout=2):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_notify, daemon=True).start()
+
+
 def abort_active_sockets():
     CANCEL_TRANSFER.set()
     with ACTIVE_SOCKETS_LOCK:
         sockets = list(ACTIVE_SOCKETS)
         ACTIVE_SOCKETS.clear()
     for s in sockets:
-        try:
-            s.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass
-        try:
-            s.close()
-        except Exception:
-            pass
-
+        close_socket_immediately(s)
 
 def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
     class FileTransferHandler(BaseHTTPRequestHandler):
@@ -492,6 +548,11 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                 self.end_headers()
 
                 CANCEL_TRANSFER.clear()
+                try:
+                    _sp = int(self.headers.get("X-Sender-Port", "8080"))
+                except ValueError:
+                    _sp = 8080
+                set_active_peer(self.client_address[0], _sp, "")
                 register_active_socket(self.connection)
                 sent = 0
                 last_pct = -1
@@ -522,11 +583,25 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                         signals.log_message.emit(f"✗ انقطع الاتصال أثناء تحميل \"{safe_name}\" للهاتف.")
                 finally:
                     unregister_active_socket(self.connection)
+                    clear_active_peer()
                     signals.transfer_progress.emit("", -1)
             else:
                 self.send_error(404, "Not found")
 
         def do_POST(self):
+            if urllib.parse.urlparse(self.path).path == "/cancel":
+                if is_cancel_authorized(self.client_address[0]):
+                    signals.remote_cancel.emit()
+                    body = b'{"status":"cancelled"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_error(403, "Forbidden")
+                return
             shared_dir = get_shared_dir()
             parsed = urllib.parse.urlparse(self.path)
             if not self._check_pin(parsed):
@@ -565,6 +640,11 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
             save_path, saved_name = get_unique_path(shared_dir, filename)
 
             CANCEL_TRANSFER.clear()
+            try:
+                _sp = int(self.headers.get("X-Sender-Port", "8080"))
+            except ValueError:
+                _sp = 8080
+            set_active_peer(self.client_address[0], _sp, "")
             register_active_socket(self.connection)
             remaining = content_length
             received = 0
@@ -578,7 +658,7 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                         if CANCEL_TRANSFER.is_set():
                             was_cancelled = True
                             break
-                        chunk = self.rfile.read(min(524288, remaining))
+                        chunk = getattr(self.rfile, "read1", self.rfile.read)(min(524288, remaining))
                         if not chunk:
                             break
                         f.write(chunk)
@@ -596,6 +676,7 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                     conn_error = True
             finally:
                 unregister_active_socket(self.connection)
+                clear_active_peer()
                 signals.transfer_progress.emit("", -1)
 
             if was_cancelled or CANCEL_TRANSFER.is_set():
@@ -656,6 +737,7 @@ class FileTransferWindow(QMainWindow):
         self.signals.confirm_receive.connect(self.on_confirm_receive)
         self.signals.file_received.connect(self.on_file_received)
         self.signals.transfer_progress.connect(self.on_transfer_progress)
+        self.signals.remote_cancel.connect(self.on_remote_cancel)
         self.signals.update_available.connect(self.on_update_available)
         self.signals.update_status.connect(self.on_update_status)
         self.last_received_path = None
@@ -1106,6 +1188,7 @@ class FileTransferWindow(QMainWindow):
                     continue
 
                 # 2. إرسال الملف بعد الموافقة
+                set_active_peer(peer["ip"], peer["port"], pin)
                 conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=15)
                 self.active_send_conn = conn
                 conn.putrequest("POST", f"/upload?name={urllib.parse.quote(filename)}")
@@ -1113,6 +1196,7 @@ class FileTransferWindow(QMainWindow):
                 conn.putheader("X-Sender-Id", SELF_ID)
                 conn.putheader("X-Sender-Name", enc_sender)
                 conn.putheader("X-Asked", "1")
+                conn.putheader("X-Sender-Port", str(PORT))
                 if pin:
                     conn.putheader("X-Pin", pin)
                 conn.endheaders()
@@ -1147,9 +1231,11 @@ class FileTransferWindow(QMainWindow):
                         self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']} (رمز {code})")
                 finally:
                     self.active_send_conn = None
+                    clear_active_peer()
                     self.signals.transfer_progress.emit("", -1)
             except Exception as e:
                 self.active_send_conn = None
+                clear_active_peer()
                 self.signals.transfer_progress.emit("", -1)
                 if self.cancel_transfer_event.is_set():
                     break
@@ -1308,16 +1394,38 @@ class FileTransferWindow(QMainWindow):
         os.makedirs(self.shared_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.shared_dir))
 
-    def cancel_current_transfer(self):
+    def on_remote_cancel(self):
         self.cancel_transfer_event.set()
         conn = self.active_send_conn
         if conn is not None:
             try:
+                close_socket_immediately(getattr(conn, "sock", None))
+            except Exception:
+                pass
+            try:
                 conn.close()
             except Exception:
                 pass
+        abort_active_sockets()
         self.progress_card.hide()
-        self.append_log("✖ تم إلغاء الإرسال.")
+        self.append_log("✖ تم إلغاء النقل من الطرف الآخر.")
+
+    def cancel_current_transfer(self):
+        send_remote_cancel()
+        self.cancel_transfer_event.set()
+        conn = self.active_send_conn
+        if conn is not None:
+            try:
+                close_socket_immediately(getattr(conn, "sock", None))
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        abort_active_sockets()
+        self.progress_card.hide()
+        self.append_log("✖ تم إلغاء النقل.")
 
     def on_transfer_progress(self, text, pct):
         if pct < 0:

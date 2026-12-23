@@ -59,6 +59,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var cancelTransfer = false
     @Volatile private var activeConnection: HttpURLConnection? = null
     @Volatile private var activeIncomingSocket: Socket? = null
+    @Volatile private var activePeerIp: String? = null
+    @Volatile private var activePeerPort: Int = 0
+    @Volatile private var activePeerPin: String = ""
     private var serverSocket: ServerSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
@@ -156,7 +159,65 @@ class MainActivity : AppCompatActivity() {
         return if (idx == 0) "${v.toLong()} B" else String.format(Locale.US, "%.1f %s", v, units[idx])
     }
 
+    private fun setActivePeer(ip: String?, port: Int, pin: String = "") {
+        activePeerIp = ip
+        activePeerPort = port
+        activePeerPin = pin
+    }
+
+    private fun clearActivePeer() {
+        activePeerIp = null
+        activePeerPort = 0
+        activePeerPin = ""
+    }
+
+    private fun notifyRemoteCancel(ip: String?, port: Int, pin: String) {
+        if (ip.isNullOrBlank() || port <= 0) return
+        thread {
+            var c: HttpURLConnection? = null
+            try {
+                c = (URL("http://$ip:$port/cancel").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 2000
+                    readTimeout = 2000
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
+                    doOutput = true
+                    setFixedLengthStreamingMode(0)
+                }
+                c.outputStream.close()
+                c.responseCode
+            } catch (_: Exception) {
+            } finally {
+                try { c?.disconnect() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun handleRemoteCancel() {
+        if (cancelTransfer) return
+        cancelTransfer = true
+        thread {
+            try { activeConnection?.disconnect() } catch (_: Exception) {}
+            try {
+                activeIncomingSocket?.let { s ->
+                    try { s.shutdownInput() } catch (_: Exception) {}
+                    try { s.shutdownOutput() } catch (_: Exception) {}
+                    s.close()
+                }
+            } catch (_: Exception) {}
+        }
+        runOnUiThread {
+            progressCard.visibility = View.GONE
+            Toast.makeText(this, "تم إلغاء النقل من الطرف الآخر", Toast.LENGTH_SHORT).show()
+        }
+        appendLog("✖ تم إلغاء النقل من الطرف الآخر.")
+    }
+
     private fun cancelCurrentTransfer() {
+        val ip = activePeerIp
+        val port = activePeerPort
+        val pin = activePeerPin
+        notifyRemoteCancel(ip, port, pin)
         cancelTransfer = true
         thread {
             try { activeConnection?.disconnect() } catch (_: Exception) {}
@@ -644,6 +705,7 @@ class MainActivity : AppCompatActivity() {
             progressText.text = "جاري تحميل: $fileName..."
         }
         thread {
+            setActivePeer(peer.ip, peer.port, pin)
             var conn: HttpURLConnection? = null
             try {
                 val encoded = URLEncoder.encode(fileName, "UTF-8")
@@ -654,6 +716,7 @@ class MainActivity : AppCompatActivity() {
                     readTimeout = 65000
                     setRequestProperty("X-Sender-Id", selfId)
                     setRequestProperty("X-Sender-Name", URLEncoder.encode(deviceName, "UTF-8"))
+                    setRequestProperty("X-Sender-Port", receiverPort.toString())
                     if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                 }
                 activeConnection = conn
@@ -697,6 +760,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 activeConnection = null
+                clearActivePeer()
                 try { conn?.disconnect() } catch (_: Exception) {}
             }
         }
@@ -881,6 +945,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                val remoteIp = s.inetAddress?.hostAddress ?: ""
+                if (fullPath.substringBefore('?') == "/cancel") {
+                    val expectedPinForCancel = appPin
+                    val ipMatches = activePeerIp != null && activePeerIp == remoteIp
+                    val pinMatches = expectedPinForCancel.isEmpty() || headers["x-pin"] == expectedPinForCancel
+                    if (ipMatches || (activePeerIp != null && pinMatches)) {
+                        handleRemoteCancel()
+                        sendHttpResponse(output, "200 OK", "{\"status\":\"cancelled\"}")
+                    } else {
+                        sendHttpResponse(output, "403 Forbidden", "{\"error\":\"forbidden\"}")
+                    }
+                    return
+                }
+
                 val expectedPin = appPin
                 if (expectedPin.isNotEmpty() && headers["x-pin"] != expectedPin) {
                     sendHttpResponse(output, "401 Unauthorized", "{\"error\":\"invalid_pin\"}")
@@ -925,6 +1003,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     cancelTransfer = false
                     activeIncomingSocket = s
+                    setActivePeer(remoteIp, headers["x-sender-port"]?.toIntOrNull() ?: peers[senderId]?.port ?: 8000, peerPins[senderId] ?: "")
                     runOnUiThread {
                         progressCard.visibility = View.VISIBLE
                         progressBar.progress = 0
@@ -961,6 +1040,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } finally {
                         activeIncomingSocket = null
+                        clearActivePeer()
                     }
                 } else {
                     sendHttpResponse(output, "404 Not Found", "{\"error\":\"not_found\"}")
@@ -1029,6 +1109,7 @@ class MainActivity : AppCompatActivity() {
         cancelTransfer = false
         val totalFiles = uris.size
         thread {
+            setActivePeer(peer.ip, peer.port, pin)
             val encSender = URLEncoder.encode(deviceName, "UTF-8")
             var successCount = 0
 
@@ -1048,6 +1129,7 @@ class MainActivity : AppCompatActivity() {
                         readTimeout = 65000
                         setRequestProperty("X-Sender-Id", selfId)
                         setRequestProperty("X-Sender-Name", encSender)
+                        setRequestProperty("X-Sender-Port", receiverPort.toString())
                         if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                     }
                     val askCode = askConn.responseCode
@@ -1081,6 +1163,7 @@ class MainActivity : AppCompatActivity() {
                         readTimeout = 15000
                         setRequestProperty("X-Sender-Id", selfId)
                         setRequestProperty("X-Sender-Name", encSender)
+                        setRequestProperty("X-Sender-Port", receiverPort.toString())
                         setRequestProperty("X-Asked", "1")
                         if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                         if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(524288)
@@ -1136,6 +1219,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            clearActivePeer()
             runOnUiThread { progressCard.visibility = View.GONE }
             if (totalFiles > 1 && !cancelTransfer) {
                 appendLog("✓ اكتمل إرسال $successCount من $totalFiles ملفات إلى ${peer.name}.")
