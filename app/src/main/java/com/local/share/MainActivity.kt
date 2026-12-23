@@ -56,6 +56,8 @@ class MainActivity : AppCompatActivity() {
     private var selectedPeer: Peer? = null
     private var selectedPeerPin: String = ""
     @Volatile private var running = true
+    @Volatile private var cancelTransfer = false
+    @Volatile private var activeConnection: HttpURLConnection? = null
     private var serverSocket: ServerSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
@@ -151,6 +153,15 @@ class MainActivity : AppCompatActivity() {
             idx++
         }
         return if (idx == 0) "${v.toLong()} B" else String.format(Locale.US, "%.1f %s", v, units[idx])
+    }
+
+    private fun cancelCurrentTransfer() {
+        cancelTransfer = true
+        thread { try { activeConnection?.disconnect() } catch (_: Exception) {} }
+        runOnUiThread {
+            progressCard.visibility = View.GONE
+            Toast.makeText(this, "تم إلغاء الإرسال", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun openFileUri(file: ReceivedFile) {
@@ -942,12 +953,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendFiles(uris: List<Uri>, peer: Peer, pin: String) {
+        cancelTransfer = false
         val totalFiles = uris.size
         thread {
             val encSender = URLEncoder.encode(deviceName, "UTF-8")
             var successCount = 0
 
             for ((index, uri) in uris.withIndex()) {
+                if (cancelTransfer) break
                 val (fileName, totalSize) = getFileInfo(uri)
                 val prefix = if (totalFiles > 1) "(${index + 1}/$totalFiles) " else ""
                 appendLog("⏳ ${prefix}بانتظار موافقة ${peer.name} على: $fileName...")
@@ -967,6 +980,7 @@ class MainActivity : AppCompatActivity() {
                     val askCode = askConn.responseCode
                     askConn.disconnect()
 
+                    if (cancelTransfer) break
                     if (askCode == 401) {
                         peerPins.remove(peer.id)
                         appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
@@ -990,45 +1004,66 @@ class MainActivity : AppCompatActivity() {
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
+                        connectTimeout = 10000
+                        readTimeout = 15000
                         setRequestProperty("X-Sender-Id", selfId)
                         setRequestProperty("X-Sender-Name", encSender)
                         setRequestProperty("X-Asked", "1")
                         if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                         if (totalSize > 0) setFixedLengthStreamingMode(totalSize) else setChunkedStreamingMode(524288)
                     }
+                    activeConnection = conn
                     var sent = 0L
+                    var lastPct = -1
                     val buffer = ByteArray(524288)
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        conn.outputStream.use { output ->
-                            var bytesRead: Int
-                            while (input.read(buffer).also { bytesRead = it } != -1) {
-                                output.write(buffer, 0, bytesRead)
-                                sent += bytesRead
-                                if (totalSize > 0) {
-                                    val pct = ((sent * 100) / totalSize).toInt()
-                                    runOnUiThread {
-                                        progressBar.progress = pct
-                                        progressText.text = "${prefix}جاري إرسال: $fileName ($pct%)"
+                    try {
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            conn.outputStream.use { output ->
+                                var bytesRead: Int
+                                while (input.read(buffer).also { bytesRead = it } != -1) {
+                                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                                    output.write(buffer, 0, bytesRead)
+                                    sent += bytesRead
+                                    if (totalSize > 0) {
+                                        val pct = ((sent * 100) / totalSize).toInt()
+                                        if (pct != lastPct) {
+                                            lastPct = pct
+                                            runOnUiThread {
+                                                progressBar.progress = pct
+                                                progressText.text = "${prefix}جاري إرسال: $fileName ($pct%)"
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    if (code == 200) {
-                        successCount++
-                        appendLog("⬆ ${prefix}تم إرسال \"$fileName\" إلى ${peer.name} ✓")
-                    } else {
-                        appendLog("✗ ${prefix}فشل إرسال \"$fileName\" (رمز $code)")
+                        val code = conn.responseCode
+                        if (code == 200) {
+                            successCount++
+                            appendLog("⬆ ${prefix}تم إرسال \"$fileName\" إلى ${peer.name} ✓")
+                        } else {
+                            appendLog("✗ ${prefix}فشل إرسال \"$fileName\" (رمز $code)")
+                        }
+                    } finally {
+                        activeConnection = null
+                        conn.disconnect()
                     }
                 } catch (e: Exception) {
-                    appendLog("✗ ${prefix}خطأ أثناء إرسال \"$fileName\": ${e.message}")
+                    activeConnection = null
+                    if (cancelTransfer) {
+                        appendLog("✖ تم إلغاء الإرسال.")
+                        break
+                    } else {
+                        appendLog("✗ ${prefix}فشل إرسال \"$fileName\": انقطع الاتصال!")
+                        runOnUiThread {
+                            Toast.makeText(this, "فشل الإرسال: انقطع الاتصال", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             }
 
             runOnUiThread { progressCard.visibility = View.GONE }
-            if (totalFiles > 1) {
+            if (totalFiles > 1 && !cancelTransfer) {
                 appendLog("✓ اكتمل إرسال $successCount من $totalFiles ملفات إلى ${peer.name}.")
             }
         }
