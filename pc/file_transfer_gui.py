@@ -539,6 +539,14 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
             finally:
                 signals.transfer_progress.emit("", -1)
 
+            if remaining > 0:
+                try:
+                    os.remove(save_path)
+                except Exception:
+                    pass
+                signals.log_message.emit(f"✗ فشل استلام \"{saved_name}\": انقطع الاتصال قبل اكتمال الملف.")
+                return
+
             signals.log_message.emit(f"⬆ تم استلامه: {saved_name} ({format_size(content_length)})")
             signals.file_received.emit(save_path, saved_name)
 
@@ -584,6 +592,8 @@ class FileTransferWindow(QMainWindow):
         self.signals.update_available.connect(self.on_update_available)
         self.signals.update_status.connect(self.on_update_status)
         self.last_received_path = None
+        self.cancel_transfer_event = threading.Event()
+        self.active_send_conn = None
 
         self._build_ui()
         self._apply_styles()
@@ -729,13 +739,19 @@ class FileTransferWindow(QMainWindow):
         prog_layout = QVBoxLayout(self.progress_card)
         prog_layout.setContentsMargins(12, 8, 12, 8)
         prog_layout.setSpacing(6)
+        prog_top = QHBoxLayout()
         self.progress_lbl = QLabel("")
         self.progress_lbl.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        self.cancel_btn = QPushButton("✖ إلغاء")
+        self.cancel_btn.setObjectName("dangerBtn")
+        self.cancel_btn.clicked.connect(self.cancel_current_transfer)
+        prog_top.addWidget(self.progress_lbl, 1)
+        prog_top.addWidget(self.cancel_btn)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedHeight(10)
-        prog_layout.addWidget(self.progress_lbl)
+        prog_layout.addLayout(prog_top)
         prog_layout.addWidget(self.progress_bar)
         self.progress_card.hide()
         root.addWidget(self.progress_card)
@@ -986,8 +1002,11 @@ class FileTransferWindow(QMainWindow):
         threading.Thread(target=self._send_files_worker, args=(peer, files, pin), daemon=True).start()
 
     def _send_files_worker(self, peer, files, pin):
+        self.cancel_transfer_event.clear()
         enc_sender = urllib.parse.quote(self.device_name)
         for file_path in files:
+            if self.cancel_transfer_event.is_set():
+                break
             filename = os.path.basename(file_path)
             file_size = os.path.getsize(file_path)
             self.signals.log_message.emit(f"⏳ بانتظار موافقة {peer['name']} على: {filename}...")
@@ -1019,7 +1038,8 @@ class FileTransferWindow(QMainWindow):
                     continue
 
                 # 2. إرسال الملف بعد الموافقة
-                conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=60)
+                conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=15)
+                self.active_send_conn = conn
                 conn.putrequest("POST", f"/upload?name={urllib.parse.quote(filename)}")
                 conn.putheader("Content-Length", str(file_size))
                 conn.putheader("X-Sender-Id", SELF_ID)
@@ -1034,6 +1054,8 @@ class FileTransferWindow(QMainWindow):
                 try:
                     with open(file_path, "rb") as f:
                         while True:
+                            if self.cancel_transfer_event.is_set():
+                                break
                             chunk = f.read(524288)
                             if not chunk:
                                 break
@@ -1044,18 +1066,26 @@ class FileTransferWindow(QMainWindow):
                                 if pct != last_pct:
                                     last_pct = pct
                                     self.signals.transfer_progress.emit(f"⬆ جاري إرسال: {filename} ({pct}%)", pct)
+                    if self.cancel_transfer_event.is_set():
+                        conn.close()
+                        break
+                    resp = conn.getresponse()
+                    code = resp.status
+                    resp.read()
+                    conn.close()
+                    if code == 200:
+                        self.signals.log_message.emit(f"✓ تم إرسال \"{filename}\" ({format_size(file_size)}) إلى {peer['name']}")
+                    else:
+                        self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']} (رمز {code})")
                 finally:
+                    self.active_send_conn = None
                     self.signals.transfer_progress.emit("", -1)
-                resp = conn.getresponse()
-                code = resp.status
-                resp.read()
-                conn.close()
-                if code == 200:
-                    self.signals.log_message.emit(f"✓ تم إرسال \"{filename}\" ({format_size(file_size)}) إلى {peer['name']}")
-                else:
-                    self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']} (رمز {code})")
             except Exception as e:
-                self.signals.log_message.emit(f"✗ خطأ أثناء الإرسال إلى {peer['name']}: {e}")
+                self.active_send_conn = None
+                self.signals.transfer_progress.emit("", -1)
+                if self.cancel_transfer_event.is_set():
+                    break
+                self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']}: انقطع الاتصال ({e})")
 
     def push_text_to_peer(self, peer):
         pin = self._get_peer_pin(peer)
@@ -1208,6 +1238,17 @@ class FileTransferWindow(QMainWindow):
     def open_folder(self):
         os.makedirs(self.shared_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.shared_dir))
+
+    def cancel_current_transfer(self):
+        self.cancel_transfer_event.set()
+        conn = self.active_send_conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self.progress_card.hide()
+        self.append_log("✖ تم إلغاء الإرسال.")
 
     def on_transfer_progress(self, text, pct):
         if pct < 0:
