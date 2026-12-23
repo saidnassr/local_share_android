@@ -330,6 +330,41 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
+CANCEL_TRANSFER = threading.Event()
+ACTIVE_SOCKETS = set()
+ACTIVE_SOCKETS_LOCK = threading.Lock()
+
+
+def register_active_socket(sock):
+    if sock is None:
+        return
+    with ACTIVE_SOCKETS_LOCK:
+        ACTIVE_SOCKETS.add(sock)
+
+
+def unregister_active_socket(sock):
+    if sock is None:
+        return
+    with ACTIVE_SOCKETS_LOCK:
+        ACTIVE_SOCKETS.discard(sock)
+
+
+def abort_active_sockets():
+    CANCEL_TRANSFER.set()
+    with ACTIVE_SOCKETS_LOCK:
+        sockets = list(ACTIVE_SOCKETS)
+        ACTIVE_SOCKETS.clear()
+    for s in sockets:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
     class FileTransferHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -456,26 +491,37 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
                 self.end_headers()
 
+                CANCEL_TRANSFER.clear()
+                register_active_socket(self.connection)
                 sent = 0
                 last_pct = -1
                 signals.transfer_progress.emit(f"⬆ جاري التحميل للهاتف: {safe_name} (0%)", 0)
                 try:
                     with open(file_path, "rb") as f:
                         while True:
+                            if CANCEL_TRANSFER.is_set():
+                                break
                             chunk = f.read(524288)
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
                             sent += len(chunk)
-                            if file_size > 0:
+                            if file_size > 0 and not CANCEL_TRANSFER.is_set():
                                 pct = int((sent * 100) / file_size)
                                 if pct != last_pct:
                                     last_pct = pct
                                     signals.transfer_progress.emit(f"⬆ جاري التحميل للهاتف: {safe_name} ({pct}%)", pct)
-                    signals.log_message.emit(f"⬇ تم تحميله للهاتف: {safe_name} ({format_size(file_size)})")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    if CANCEL_TRANSFER.is_set():
+                        signals.log_message.emit(f"✖ تم إلغاء تحميل \"{safe_name}\" للهاتف.")
+                    else:
+                        signals.log_message.emit(f"⬇ تم تحميله للهاتف: {safe_name} ({format_size(file_size)})")
+                except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+                    if CANCEL_TRANSFER.is_set():
+                        signals.log_message.emit(f"✖ تم إلغاء تحميل \"{safe_name}\" للهاتف.")
+                    else:
+                        signals.log_message.emit(f"✗ انقطع الاتصال أثناء تحميل \"{safe_name}\" للهاتف.")
                 finally:
+                    unregister_active_socket(self.connection)
                     signals.transfer_progress.emit("", -1)
             else:
                 self.send_error(404, "Not found")
@@ -518,28 +564,49 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
             os.makedirs(shared_dir, exist_ok=True)
             save_path, saved_name = get_unique_path(shared_dir, filename)
 
+            CANCEL_TRANSFER.clear()
+            register_active_socket(self.connection)
             remaining = content_length
             received = 0
             last_pct = -1
+            was_cancelled = False
+            conn_error = False
             signals.transfer_progress.emit(f"⬇ جاري استلام: {saved_name} (0%)", 0)
             try:
                 with open(save_path, "wb") as f:
                     while remaining > 0:
+                        if CANCEL_TRANSFER.is_set():
+                            was_cancelled = True
+                            break
                         chunk = self.rfile.read(min(524288, remaining))
                         if not chunk:
                             break
                         f.write(chunk)
                         remaining -= len(chunk)
                         received += len(chunk)
-                        if content_length > 0:
+                        if content_length > 0 and not CANCEL_TRANSFER.is_set():
                             pct = int((received * 100) / content_length)
                             if pct != last_pct:
                                 last_pct = pct
                                 signals.transfer_progress.emit(f"⬇ جاري استلام: {saved_name} ({pct}%)", pct)
+            except (OSError, ConnectionResetError, BrokenPipeError, ValueError):
+                if CANCEL_TRANSFER.is_set():
+                    was_cancelled = True
+                else:
+                    conn_error = True
             finally:
+                unregister_active_socket(self.connection)
                 signals.transfer_progress.emit("", -1)
 
-            if remaining > 0:
+            if was_cancelled or CANCEL_TRANSFER.is_set():
+                try:
+                    os.remove(save_path)
+                except Exception:
+                    pass
+                signals.log_message.emit(f"✖ تم إلغاء استلام \"{saved_name}\".")
+                return
+
+            if conn_error or remaining > 0:
                 try:
                     os.remove(save_path)
                 except Exception:
@@ -1003,6 +1070,7 @@ class FileTransferWindow(QMainWindow):
 
     def _send_files_worker(self, peer, files, pin):
         self.cancel_transfer_event.clear()
+        CANCEL_TRANSFER.clear()
         enc_sender = urllib.parse.quote(self.device_name)
         for file_path in files:
             if self.cancel_transfer_event.is_set():
@@ -1086,6 +1154,7 @@ class FileTransferWindow(QMainWindow):
                 if self.cancel_transfer_event.is_set():
                     break
                 self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']}: انقطع الاتصال ({e})")
+                break
 
     def push_text_to_peer(self, peer):
         pin = self._get_peer_pin(peer)
@@ -1253,7 +1322,7 @@ class FileTransferWindow(QMainWindow):
     def on_transfer_progress(self, text, pct):
         if pct < 0:
             self.progress_card.hide()
-        else:
+        elif not CANCEL_TRANSFER.is_set():
             self.progress_lbl.setText(text)
             self.progress_bar.setValue(pct)
             self.progress_card.show()

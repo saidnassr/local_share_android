@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var running = true
     @Volatile private var cancelTransfer = false
     @Volatile private var activeConnection: HttpURLConnection? = null
+    @Volatile private var activeIncomingSocket: Socket? = null
     private var serverSocket: ServerSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
@@ -157,10 +158,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun cancelCurrentTransfer() {
         cancelTransfer = true
-        thread { try { activeConnection?.disconnect() } catch (_: Exception) {} }
+        thread {
+            try { activeConnection?.disconnect() } catch (_: Exception) {}
+            try {
+                activeIncomingSocket?.let { s ->
+                    try { s.shutdownInput() } catch (_: Exception) {}
+                    try { s.shutdownOutput() } catch (_: Exception) {}
+                    s.close()
+                }
+            } catch (_: Exception) {}
+        }
         runOnUiThread {
             progressCard.visibility = View.GONE
-            Toast.makeText(this, "تم إلغاء الإرسال", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "تم إلغاء النقل", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -266,7 +276,7 @@ class MainActivity : AppCompatActivity() {
         progressCard.addView(progressText)
         progressCard.addView(progressBar)
      val cancelBtn = Button(this).apply {
-         text = "✖ إلغاء الإرسال"
+         text = "✖ إلغاء النقل"
          textSize = 12f
          isAllCaps = false
          setTypeface(null, Typeface.BOLD)
@@ -627,37 +637,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadFileFromPeer(peer: Peer, fileName: String, pin: String) {
+        cancelTransfer = false
         runOnUiThread {
             progressCard.visibility = View.VISIBLE
             progressBar.progress = 0
             progressText.text = "جاري تحميل: $fileName..."
         }
         thread {
+            var conn: HttpURLConnection? = null
             try {
                 val encoded = URLEncoder.encode(fileName, "UTF-8")
                 val url = URL("http://${peer.ip}:${peer.port}/download?name=$encoded")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
+                conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 65000
                     setRequestProperty("X-Sender-Id", selfId)
                     setRequestProperty("X-Sender-Name", URLEncoder.encode(deviceName, "UTF-8"))
                     if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
                 }
+                activeConnection = conn
                 if (conn.responseCode != 200) {
                     val code = conn.responseCode
-                    conn.disconnect()
                     if (code == 401) peerPins.remove(peer.id)
                     runOnUiThread { progressCard.visibility = View.GONE }
                     appendLog("✗ فشل تحميل $fileName (رمز $code)")
                     return@thread
                 }
                 val totalSize = conn.contentLengthLong
-                val savedUri = saveStreamToDownloads(fileName, conn.inputStream, totalSize) { pct ->
-                    runOnUiThread {
-                        progressBar.progress = pct
-                        progressText.text = "جاري تحميل: $fileName ($pct%)"
-                    }
-                }
-                conn.disconnect()
+                val savedUri = saveStreamToDownloads(
+                    fileName = fileName,
+                    input = conn.inputStream,
+                    expectedBytes = totalSize,
+                    onProgress = { pct ->
+                        runOnUiThread {
+                            if (!cancelTransfer) {
+                                progressBar.progress = pct
+                                progressText.text = "جاري تحميل: $fileName ($pct%)"
+                            }
+                        }
+                    },
+                    shouldCancel = { cancelTransfer }
+                )
                 runOnUiThread {
                     progressCard.visibility = View.GONE
                     Toast.makeText(this, "تم حفظ $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
@@ -666,7 +687,17 @@ class MainActivity : AppCompatActivity() {
                 appendLog("⬇ تم تحميل \"$fileName\" ✓")
             } catch (e: Exception) {
                 runOnUiThread { progressCard.visibility = View.GONE }
-                appendLog("✗ خطأ أثناء التحميل: ${e.message}")
+                if (cancelTransfer) {
+                    appendLog("✖ تم إلغاء تحميل \"$fileName\".")
+                } else {
+                    appendLog("✗ فشل تحميل \"$fileName\": انقطع الاتصال!")
+                    runOnUiThread {
+                        Toast.makeText(this, "فشل التحميل: انقطع الاتصال", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                activeConnection = null
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
         }
     }
@@ -675,7 +706,8 @@ class MainActivity : AppCompatActivity() {
         fileName: String,
         input: InputStream,
         expectedBytes: Long,
-        onProgress: ((Int) -> Unit)? = null
+        onProgress: ((Int) -> Unit)? = null,
+        shouldCancel: (() -> Boolean)? = null
     ): Uri {
         val safeName = fileName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "file_${System.currentTimeMillis()}" }
         val buffer = ByteArray(524288)
@@ -688,21 +720,31 @@ class MainActivity : AppCompatActivity() {
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IOException("تعذر إنشاء الملف في التنزيلات")
-            contentResolver.openOutputStream(uri)?.use { out ->
-                copyWithLimit(input, out, expectedBytes, buffer, onProgress)
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    copyWithLimit(input, out, expectedBytes, buffer, onProgress, shouldCancel)
+                } ?: throw IOException("تعذر فتح الملف للكتابة")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                return uri
+            } catch (e: Exception) {
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
             }
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            contentResolver.update(uri, values, null, null)
-            return uri
         } else {
             val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
             val dir = File(baseDir, "LocalShare").apply { mkdirs() }
             val outFile = File(dir, safeName)
-            FileOutputStream(outFile).use { out ->
-                copyWithLimit(input, out, expectedBytes, buffer, onProgress)
+            try {
+                FileOutputStream(outFile).use { out ->
+                    copyWithLimit(input, out, expectedBytes, buffer, onProgress, shouldCancel)
+                }
+                return FileProvider.getUriForFile(this, "$packageName.provider", outFile)
+            } catch (e: Exception) {
+                try { outFile.delete() } catch (_: Exception) {}
+                throw e
             }
-            return FileProvider.getUriForFile(this, "$packageName.provider", outFile)
         }
     }
 
@@ -711,23 +753,33 @@ class MainActivity : AppCompatActivity() {
         output: OutputStream,
         expectedBytes: Long,
         buffer: ByteArray,
-        onProgress: ((Int) -> Unit)?
+        onProgress: ((Int) -> Unit)?,
+        shouldCancel: (() -> Boolean)? = null
     ) {
         var copied = 0L
+        var lastPct = -1
         if (expectedBytes > 0) {
             var remaining = expectedBytes
             while (remaining > 0) {
+                if (shouldCancel?.invoke() == true) throw InterruptedIOException("cancelled")
                 val toRead = minOf(buffer.size.toLong(), remaining).toInt()
                 val n = input.read(buffer, 0, toRead)
                 if (n <= 0) break
                 output.write(buffer, 0, n)
                 remaining -= n
                 copied += n
-                onProgress?.invoke(((copied * 100) / expectedBytes).toInt())
+                val pct = ((copied * 100) / expectedBytes).toInt()
+                if (pct != lastPct) {
+                    lastPct = pct
+                    onProgress?.invoke(pct)
+                }
             }
+            if (shouldCancel?.invoke() == true) throw InterruptedIOException("cancelled")
+            if (remaining > 0) throw IOException("connection_dropped")
         } else {
             var n: Int
             while (input.read(buffer).also { n = it } != -1) {
+                if (shouldCancel?.invoke() == true) throw InterruptedIOException("cancelled")
                 output.write(buffer, 0, n)
                 copied += n
             }
@@ -871,24 +923,45 @@ class MainActivity : AppCompatActivity() {
                             return
                         }
                     }
+                    cancelTransfer = false
+                    activeIncomingSocket = s
                     runOnUiThread {
                         progressCard.visibility = View.VISIBLE
                         progressBar.progress = 0
                         progressText.text = "جاري استقبال: $fileName..."
                     }
-                    val savedUri = saveStreamToDownloads(fileName, input, contentLength) { pct ->
+                    try {
+                        val savedUri = saveStreamToDownloads(
+                            fileName = fileName,
+                            input = input,
+                            expectedBytes = contentLength,
+                            onProgress = { pct ->
+                                runOnUiThread {
+                                    if (!cancelTransfer) {
+                                        progressBar.progress = pct
+                                        progressText.text = "جاري استقبال: $fileName ($pct%)"
+                                    }
+                                }
+                            },
+                            shouldCancel = { cancelTransfer }
+                        )
                         runOnUiThread {
-                            progressBar.progress = pct
-                            progressText.text = "جاري استقبال: $fileName ($pct%)"
+                            progressCard.visibility = View.GONE
+                            Toast.makeText(this, "تم استلام $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
                         }
+                        recordReceivedFile(fileName, savedUri)
+                        appendLog("⬇ تم استلام \"$fileName\" ✓")
+                        sendHttpResponse(output, "200 OK")
+                    } catch (e: Exception) {
+                        runOnUiThread { progressCard.visibility = View.GONE }
+                        if (cancelTransfer) {
+                            appendLog("✖ تم إلغاء استلام \"$fileName\".")
+                        } else {
+                            appendLog("✗ فشل استلام \"$fileName\": انقطع الاتصال!")
+                        }
+                    } finally {
+                        activeIncomingSocket = null
                     }
-                    runOnUiThread {
-                        progressCard.visibility = View.GONE
-                        Toast.makeText(this, "تم استلام $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
-                    }
-                    recordReceivedFile(fileName, savedUri)
-                    appendLog("⬇ تم استلام \"$fileName\" ✓")
-                    sendHttpResponse(output, "200 OK")
                 } else {
                     sendHttpResponse(output, "404 Not Found", "{\"error\":\"not_found\"}")
                 }
@@ -1058,6 +1131,7 @@ class MainActivity : AppCompatActivity() {
                         runOnUiThread {
                             Toast.makeText(this, "فشل الإرسال: انقطع الاتصال", Toast.LENGTH_SHORT).show()
                         }
+                        break
                     }
                 }
             }
