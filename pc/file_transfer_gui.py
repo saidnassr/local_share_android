@@ -20,7 +20,7 @@ from PyQt5.QtGui import QPixmap, QDesktopServices, QFont, QIcon
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QFileDialog, QTextEdit, QFrame, QLineEdit,
-    QMessageBox, QInputDialog, QScrollArea
+    QMessageBox, QInputDialog, QScrollArea, QProgressBar
 )
 
 try:
@@ -320,6 +320,7 @@ class ServerSignals(QObject):
     peers_changed = Signal()
     confirm_receive = Signal(object)
     file_received = Signal(str, str)
+    transfer_progress = Signal(str, int)
     update_available = Signal(int, str)
     update_status = Signal(str)
 
@@ -455,6 +456,9 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
                 self.end_headers()
 
+                sent = 0
+                last_pct = -1
+                signals.transfer_progress.emit(f"⬆ جاري التحميل للهاتف: {safe_name} (0%)", 0)
                 try:
                     with open(file_path, "rb") as f:
                         while True:
@@ -462,9 +466,17 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
+                            sent += len(chunk)
+                            if file_size > 0:
+                                pct = int((sent * 100) / file_size)
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    signals.transfer_progress.emit(f"⬆ جاري التحميل للهاتف: {safe_name} ({pct}%)", pct)
                     signals.log_message.emit(f"⬇ تم تحميله للهاتف: {safe_name} ({format_size(file_size)})")
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                finally:
+                    signals.transfer_progress.emit("", -1)
             else:
                 self.send_error(404, "Not found")
 
@@ -507,13 +519,25 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
             save_path, saved_name = get_unique_path(shared_dir, filename)
 
             remaining = content_length
-            with open(save_path, "wb") as f:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(524288, remaining))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    remaining -= len(chunk)
+            received = 0
+            last_pct = -1
+            signals.transfer_progress.emit(f"⬇ جاري استلام: {saved_name} (0%)", 0)
+            try:
+                with open(save_path, "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(524288, remaining))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+                        received += len(chunk)
+                        if content_length > 0:
+                            pct = int((received * 100) / content_length)
+                            if pct != last_pct:
+                                last_pct = pct
+                                signals.transfer_progress.emit(f"⬇ جاري استلام: {saved_name} ({pct}%)", pct)
+            finally:
+                signals.transfer_progress.emit("", -1)
 
             signals.log_message.emit(f"⬆ تم استلامه: {saved_name} ({format_size(content_length)})")
             signals.file_received.emit(save_path, saved_name)
@@ -556,6 +580,7 @@ class FileTransferWindow(QMainWindow):
         self.signals.peers_changed.connect(self.refresh_peers_ui)
         self.signals.confirm_receive.connect(self.on_confirm_receive)
         self.signals.file_received.connect(self.on_file_received)
+        self.signals.transfer_progress.connect(self.on_transfer_progress)
         self.signals.update_available.connect(self.on_update_available)
         self.signals.update_status.connect(self.on_update_status)
         self.last_received_path = None
@@ -698,6 +723,23 @@ class FileTransferWindow(QMainWindow):
         conn_layout.addWidget(self.qr_label)
         root.addWidget(conn_card)
 
+        # Transfer Progress Card
+        self.progress_card = QFrame()
+        self.progress_card.setObjectName("card")
+        prog_layout = QVBoxLayout(self.progress_card)
+        prog_layout.setContentsMargins(12, 8, 12, 8)
+        prog_layout.setSpacing(6)
+        self.progress_lbl = QLabel("")
+        self.progress_lbl.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(10)
+        prog_layout.addWidget(self.progress_lbl)
+        prog_layout.addWidget(self.progress_bar)
+        self.progress_card.hide()
+        root.addWidget(self.progress_card)
+
         # Recent Received File Card
         self.recent_file_card = QFrame()
         self.recent_file_card.setObjectName("card")
@@ -773,6 +815,15 @@ class FileTransferWindow(QMainWindow):
             #dangerBtn:hover { background-color: #dc2626; }
             #secBtn { background-color: #334155; color: #f8fafc; }
             #secBtn:hover { background-color: #475569; }
+            QProgressBar {
+                background-color: #334155;
+                border: none;
+                border-radius: 5px;
+            }
+            QProgressBar::chunk {
+                background-color: #10b981;
+                border-radius: 5px;
+            }
         """)
 
     def on_confirm_receive(self, req):
@@ -977,12 +1028,24 @@ class FileTransferWindow(QMainWindow):
                 if pin:
                     conn.putheader("X-Pin", pin)
                 conn.endheaders()
-                with open(file_path, "rb") as f:
-                    while True:
-                        chunk = f.read(524288)
-                        if not chunk:
-                            break
-                        conn.send(chunk)
+                sent = 0
+                last_pct = -1
+                self.signals.transfer_progress.emit(f"⬆ جاري إرسال: {filename} (0%)", 0)
+                try:
+                    with open(file_path, "rb") as f:
+                        while True:
+                            chunk = f.read(524288)
+                            if not chunk:
+                                break
+                            conn.send(chunk)
+                            sent += len(chunk)
+                            if file_size > 0:
+                                pct = int((sent * 100) / file_size)
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    self.signals.transfer_progress.emit(f"⬆ جاري إرسال: {filename} ({pct}%)", pct)
+                finally:
+                    self.signals.transfer_progress.emit("", -1)
                 resp = conn.getresponse()
                 code = resp.status
                 resp.read()
@@ -1145,6 +1208,14 @@ class FileTransferWindow(QMainWindow):
     def open_folder(self):
         os.makedirs(self.shared_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.shared_dir))
+
+    def on_transfer_progress(self, text, pct):
+        if pct < 0:
+            self.progress_card.hide()
+        else:
+            self.progress_lbl.setText(text)
+            self.progress_bar.setValue(pct)
+            self.progress_card.show()
 
     def on_file_received(self, path, name):
         self.last_received_path = path
