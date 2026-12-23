@@ -13,6 +13,8 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.view.DragEvent
+import android.view.DragAndDropPermissions
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -74,7 +76,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recentFileCard: LinearLayout
     private lateinit var recentFileName: TextView
     private lateinit var recentListBtn: Button
+    private lateinit var dropBanner: TextView
     private lateinit var logText: TextView
+    private val dragPermissions = mutableListOf<DragAndDropPermissions>()
 
     private val prefs by lazy { getSharedPreferences("local_share_prefs", Context.MODE_PRIVATE) }
 
@@ -235,6 +239,131 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setDropBannerState(state: String) {
+        when (state) {
+            "active" -> {
+                dropBanner.text = "📥 أفلت الملفات هنا لإرسالها الآن"
+                dropBanner.setTextColor(Color.parseColor("#E0F2FE"))
+                dropBanner.background = roundedBg("#0C4A6E", "#38BDF8", 10)
+            }
+            "hover" -> {
+                dropBanner.text = "🎯 أفلت الآن لإرسال الملفات!"
+                dropBanner.setTextColor(Color.parseColor("#ECFDF5"))
+                dropBanner.background = roundedBg("#065F46", "#34D399", 10)
+            }
+            else -> {
+                dropBanner.text = "📥 اسحب الملفات وأفلتها هنا للإرسال السريع"
+                dropBanner.setTextColor(Color.parseColor("#94A3B8"))
+                dropBanner.background = roundedBg("#111827", "#334155", 10)
+            }
+        }
+    }
+
+    private fun attachDropListener(view: View, targetPeer: Peer?) {
+        view.setOnDragListener { _: View, event: DragEvent ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> {
+                    setDropBannerState("active")
+                    true
+                }
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    if (targetPeer != null) {
+                        view.background = roundedBg("#1E3A5F", "#38BDF8", 14)
+                        dropBanner.text = "🎯 أفلت لإرسال الملفات إلى ${targetPeer.name}"
+                        dropBanner.setTextColor(Color.parseColor("#ECFDF5"))
+                        dropBanner.background = roundedBg("#065F46", "#34D399", 10)
+                    } else {
+                        setDropBannerState("hover")
+                    }
+                    true
+                }
+                DragEvent.ACTION_DRAG_LOCATION -> true
+                DragEvent.ACTION_DRAG_EXITED -> {
+                    if (targetPeer != null) {
+                        view.background = roundedBg("#1E293B", "#334155", 14)
+                    }
+                    setDropBannerState("active")
+                    true
+                }
+                DragEvent.ACTION_DROP -> {
+                    if (targetPeer != null) {
+                        view.background = roundedBg("#1E293B", "#334155", 14)
+                    }
+                    setDropBannerState("idle")
+                    handleDropEvent(event, targetPeer)
+                }
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    if (targetPeer != null) {
+                        view.background = roundedBg("#1E293B", "#334155", 14)
+                    }
+                    setDropBannerState("idle")
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun handleDropEvent(event: DragEvent, targetPeer: Peer?): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                val perm: DragAndDropPermissions? = requestDragAndDropPermissions(event)
+                if (perm != null) {
+                    dragPermissions.add(perm)
+                }
+            } catch (_: Exception) {}
+        }
+
+        val clip: ClipData? = event.clipData
+        val uris = mutableListOf<Uri>()
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val itemUri: Uri? = clip.getItemAt(i).uri
+                if (itemUri != null && !uris.contains(itemUri)) {
+                    uris.add(itemUri)
+                }
+            }
+        }
+
+        if (uris.isEmpty()) {
+            Toast.makeText(this, "اسحب ملفات (صور أو مستندات) وليس نصاً فقط", Toast.LENGTH_SHORT).show()
+            return false
+        }
+
+        if (targetPeer != null) {
+            withPeerPin(targetPeer) { pin: String -> sendFiles(uris, targetPeer, pin) }
+            return true
+        }
+
+        val list: List<Peer> = peers.values.toList()
+        when {
+            list.isEmpty() -> {
+                appendLog("⚠ لا توجد أجهزة متصلة حالياً لاستقبال الملفات المسحوبة.")
+                Toast.makeText(this, "لا توجد أجهزة متصلة حالياً", Toast.LENGTH_SHORT).show()
+            }
+            list.size == 1 -> {
+                val onlyPeer = list[0]
+                withPeerPin(onlyPeer) { pin: String -> sendFiles(uris, onlyPeer, pin) }
+            }
+            else -> {
+                val labels = list.map { pItem: Peer ->
+                    val icon = if (pItem.os.equals("Android", ignoreCase = true)) "📱" else "💻"
+                    val lock = if (pItem.pinRequired) " 🔒" else ""
+                    "$icon ${pItem.name}$lock (${pItem.ip})"
+                }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("إرسال ${uris.size} ملف إلى:")
+                    .setItems(labels) { _: android.content.DialogInterface, which: Int ->
+                        val chosen = list[which]
+                        withPeerPin(chosen) { pin: String -> sendFiles(uris, chosen, pin) }
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            }
+        }
+        return true
+    }
+
     private fun openFileUri(file: ReceivedFile) {
         try {
             val ext = file.name.substringAfterLast('.', "").lowercase(Locale.US)
@@ -315,6 +444,18 @@ class MainActivity : AppCompatActivity() {
         header.addView(settingsBtn)
         header.addView(badgeView)
         root.addView(header)
+        dropBanner = TextView(this).apply {
+            text = "📥 اسحب الملفات وأفلتها هنا للإرسال السريع"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#94A3B8"))
+            background = roundedBg("#111827", "#334155", 10)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        root.addView(dropBanner)
 
         progressCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -449,6 +590,7 @@ class MainActivity : AppCompatActivity() {
         logScroll.addView(logText)
         root.addView(logScroll)
 
+        attachDropListener(root, null)
         return root
     }
 
@@ -633,6 +775,7 @@ class MainActivity : AppCompatActivity() {
             }
             card.addView(browseBtn)
         }
+        attachDropListener(card, peer)
         return card
     }
 
@@ -1447,6 +1590,12 @@ class MainActivity : AppCompatActivity() {
         try { serverSocket?.close() } catch (_: Exception) {}
         try {
             if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {}
+        try {
+            dragPermissions.forEach { dpPerm: DragAndDropPermissions ->
+                try { dpPerm.release() } catch (_: Exception) {}
+            }
+            dragPermissions.clear()
         } catch (_: Exception) {}
         super.onDestroy()
     }

@@ -736,6 +736,8 @@ class FileTransferWindow(QMainWindow):
         self.signals.peers_changed.connect(self.refresh_peers_ui)
         self.signals.confirm_receive.connect(self.on_confirm_receive)
         self.signals.file_received.connect(self.on_file_received)
+        from PyQt5.QtCore import QTimer
+        QTimer.singleShot(0, self._enable_window_drop)
         self.signals.transfer_progress.connect(self.on_transfer_progress)
         self.signals.remote_cancel.connect(self.on_remote_cancel)
         self.signals.update_available.connect(self.on_update_available)
@@ -904,6 +906,17 @@ class FileTransferWindow(QMainWindow):
         prog_layout.addWidget(self.progress_bar)
         self.progress_card.hide()
         root.addWidget(self.progress_card)
+
+        # Drag & Drop Banner
+        from PyQt5.QtCore import Qt
+        self.drop_banner = QLabel("📥 اسحب الملفات من جهازك وأفلتها هنا للإرسال السريع")
+        self.drop_banner.setAlignment(Qt.AlignCenter)
+        self.drop_banner.setStyleSheet(
+            "QLabel { background-color: #0f172a; color: #94a3b8; "
+            "border: 2px dashed #334155; border-radius: 10px; "
+            "padding: 8px; font-weight: bold; }"
+        )
+        root.addWidget(self.drop_banner)
 
         # Recent Received File Card
         self.recent_file_card = QFrame()
@@ -1537,6 +1550,148 @@ class FileTransferWindow(QMainWindow):
                 os.execv(sys.executable, [sys.executable, script_path])
         except Exception as e:
             self.signals.update_status.emit(f"فشل تحميل التحديث:\n{e}")
+
+    def _enable_window_drop(self):
+        from PyQt5.QtWidgets import QWidget
+        for w in self.findChildren(QWidget):
+            w.setAcceptDrops(False)
+        self.setAcceptDrops(True)
+
+    def _set_drop_banner_state(self, state):
+        if not hasattr(self, "drop_banner"):
+            return
+        if state == "active":
+            self.drop_banner.setText("🎯 أفلت الملفات هنا لإرسالها الآن!")
+            self.drop_banner.setStyleSheet(
+                "QLabel { background-color: #064e3b; color: #ecfdf5; "
+                "border: 2px dashed #34d399; border-radius: 10px; "
+                "padding: 10px; font-weight: bold; }"
+            )
+        else:
+            self.drop_banner.setText("📥 اسحب الملفات من جهازك وأفلتها هنا للإرسال السريع")
+            self.drop_banner.setStyleSheet(
+                "QLabel { background-color: #0f172a; color: #94a3b8; "
+                "border: 2px dashed #334155; border-radius: 10px; "
+                "padding: 8px; font-weight: bold; }"
+            )
+
+    def _get_online_peers(self):
+        candidates = []
+        raw = None
+        for attr in ("peers", "devices", "discovered_peers", "peer_map"):
+            val = getattr(self, attr, None)
+            if isinstance(val, dict):
+                raw = val
+                break
+        if raw is None:
+            for attr in ("peers", "devices", "discovered_peers", "peer_map"):
+                val = globals().get(attr)
+                if isinstance(val, dict):
+                    raw = val
+                    break
+        if isinstance(raw, dict):
+            for v in list(raw.values()):
+                if isinstance(v, dict) and v.get("ip") and v.get("port"):
+                    candidates.append(v)
+                elif isinstance(v, (list, tuple)) and v and isinstance(v[0], dict) and v[0].get("ip"):
+                    candidates.append(v[0])
+        return candidates
+
+    def dragEnterEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() and any(u.isLocalFile() for u in md.urls()):
+            self._set_drop_banner_state("active")
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() and any(u.isLocalFile() for u in md.urls()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_banner_state("idle")
+        event.accept()
+
+    def dropEvent(self, event):
+        from PyQt5.QtCore import QTimer
+        self._set_drop_banner_state("idle")
+        md = event.mimeData()
+        if not md.hasUrls():
+            event.ignore()
+            return
+        files = []
+        folders = 0
+        for u in md.urls():
+            if not u.isLocalFile():
+                continue
+            path = u.toLocalFile()
+            if os.path.isfile(path):
+                if path not in files:
+                    files.append(path)
+            elif os.path.isdir(path):
+                folders += 1
+        event.acceptProposedAction()
+        if not files:
+            if folders > 0:
+                self.append_log("⚠ سحب المجلدات غير مدعوم حالياً — اسحب ملفات فقط.")
+            return
+        if folders > 0:
+            self.append_log(f"ℹ تم تجاهل {folders} مجلد وإرسال الملفات فقط.")
+        QTimer.singleShot(0, lambda f=list(files): self.send_dropped_files(f))
+
+    def send_dropped_files(self, files):
+        if getattr(self, "active_send_conn", None) is not None:
+            self.append_log("⚠ يوجد إرسال جارٍ بالفعل — انتظر اكتماله أو اضغط إلغاء.")
+            return
+        online = self._get_online_peers()
+        if not online:
+            self.append_log("⚠ لا توجد أجهزة متصلة حالياً لاستقبال الملفات المسحوبة.")
+            QMessageBox.information(self, "السحب والإفلات", "لا توجد أجهزة متصلة حالياً على الشبكة.")
+            return
+        if len(online) == 1:
+            peer = online[0]
+        else:
+            labels = []
+            for p_item in online:
+                lock = " 🔒" if p_item.get("pin_required") else ""
+                labels.append(f"{p_item.get('name', 'جهاز')}{lock} ({p_item.get('ip', '')})")
+            chosen, ok = QInputDialog.getItem(
+                self,
+                "إرسال الملفات المسحوبة",
+                f"اختر الجهاز لإرسال {len(files)} ملف إليه:",
+                labels,
+                0,
+                False,
+            )
+            if not ok:
+                return
+            peer = online[labels.index(chosen)]
+
+        pin = ""
+        if peer.get("pin_required"):
+            pin_cache = getattr(self, "peer_pins", None)
+            if isinstance(pin_cache, dict) and peer.get("id") in pin_cache:
+                pin = pin_cache[peer["id"]]
+            else:
+                from PyQt5.QtWidgets import QLineEdit
+                val, ok = QInputDialog.getText(
+                    self,
+                    "رمز PIN مطلوب",
+                    f"أدخل رمز PIN لجهاز {peer.get('name', 'الجهاز')}:",
+                    QLineEdit.Password,
+                )
+                if not ok or not val.strip():
+                    return
+                pin = val.strip()
+                if isinstance(pin_cache, dict) and peer.get("id"):
+                    pin_cache[peer["id"]] = pin
+
+        self.append_log(f"📥 تم التقاط {len(files)} ملف مسحوب — جاري الإرسال إلى {peer.get('name', 'جهاز')}...")
+        threading.Thread(target=self._send_files_worker, args=(peer, files, pin), daemon=True).start()
 
     def closeEvent(self, event):
         self.stop_server()
