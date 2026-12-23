@@ -254,6 +254,19 @@ class MainActivity : AppCompatActivity() {
         }
         progressCard.addView(progressText)
         progressCard.addView(progressBar)
+     val cancelBtn = Button(this).apply {
+         text = "✖ إلغاء الإرسال"
+         textSize = 12f
+         isAllCaps = false
+         setTypeface(null, Typeface.BOLD)
+         setTextColor(Color.WHITE)
+         background = roundedBg("#EF4444", null, 8)
+         layoutParams = LinearLayout.LayoutParams(
+             LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
+         ).apply { topMargin = dp(8) }
+         setOnClickListener { cancelCurrentTransfer() }
+     }
+     progressCard.addView(cancelBtn)
         root.addView(progressCard)
 
         // بطاقة فتح آخر ملف مستلم مباشرة
