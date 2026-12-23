@@ -47,4 +47,5 @@ jobs:
           TAG="pc-build-${GITHUB_RUN_NUMBER}"
           gh release create "$TAG" pc/dist/LocalShare.exe pc/file_transfer_gui.py \
             --title "Local Share PC (Build $GITHUB_RUN_NUMBER)" \
-            --notes "تحديث تلقائي لبرنامج الكمبيوتر (Windows & Linux) رقم $GITHUB_RUN_NUMBER"
+            --notes "تحديث تلقائي لبرنامج الكمبيوتر (Windows & Linux) رقم $GITHUB_RUN_NUMBER" \
+            --latest=false
