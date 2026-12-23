@@ -13,6 +13,11 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import java.util.zip.ZipOutputStream
+import java.util.zip.ZipFile
+import java.util.zip.ZipEntry
+import java.util.zip.Deflater
+import android.provider.DocumentsContract
 import android.view.DragEvent
 import android.view.DragAndDropPermissions
 import android.os.Environment
@@ -47,7 +52,7 @@ data class Peer(
     var lastSeen: Long
 )
 
-data class ReceivedFile(val name: String, val uri: Uri)
+data class ReceivedFile(val name: String, val uri: Uri, val isFolder: Boolean = false)
 
 class MainActivity : AppCompatActivity() {
     private val discoveryPort = 45454
@@ -119,6 +124,11 @@ class MainActivity : AppCompatActivity() {
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         val peer = selectedPeer
         if (uris.isNotEmpty() && peer != null) sendFiles(uris, peer, selectedPeerPin)
+    }
+
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri: Uri? ->
+        val peer = selectedPeer
+        if (treeUri != null && peer != null) sendFolder(treeUri, peer, selectedPeerPin)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -365,6 +375,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openFileUri(file: ReceivedFile) {
+        if (file.isFolder) {
+            Toast.makeText(this, "تم حفظ المجلد في Downloads/LocalShare/${file.name}", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+            } catch (_: Exception) {}
+            return
+        }
         try {
             val ext = file.name.substringAfterLast('.', "").lowercase(Locale.US)
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
@@ -379,11 +396,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun recordReceivedFile(name: String, uri: Uri) {
-        val rf = ReceivedFile(name, uri)
+    private fun recordReceivedFile(name: String, uri: Uri, isFolder: Boolean = false) {
+        val rf = ReceivedFile(name, uri, isFolder)
         runOnUiThread {
             receivedFiles.add(0, rf)
-            recentFileName.text = "📄 $name"
+            recentFileName.text = if (isFolder) "📁 $name" else "📄 $name"
             recentListBtn.text = "الكل (${receivedFiles.size})"
             recentListBtn.visibility = if (receivedFiles.size > 1) View.VISIBLE else View.GONE
             recentFileCard.visibility = View.VISIBLE
@@ -392,7 +409,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showReceivedFilesList() {
         if (receivedFiles.isEmpty()) return
-        val names = receivedFiles.map { "📄 ${it.name}" }.toTypedArray()
+        val names = receivedFiles.map { rf: ReceivedFile -> if (rf.isFolder) "📁 ${rf.name}" else "📄 ${rf.name}" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("الملفات المستلمة (اضغط للفتح)")
             .setItems(names) { _, which -> openFileUri(receivedFiles[which]) }
@@ -760,6 +777,26 @@ class MainActivity : AppCompatActivity() {
         card.addView(subTv)
         card.addView(btnRow1)
 
+        val sendFolderBtn = Button(this).apply {
+            text = "📁 إرسال مجلد كامل"
+            textSize = 13f
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundedBg("#D97706", null, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+            ).apply { bottomMargin = dp(8) }
+            setOnClickListener {
+                withPeerPin(peer) { pin: String ->
+                    selectedPeer = peer
+                    selectedPeerPin = pin
+                    pickFolder.launch(null)
+                }
+            }
+        }
+        card.addView(sendFolderBtn)
+
         if (!peer.os.equals("Android", ignoreCase = true)) {
             val browseBtn = Button(this).apply {
                 text = "📂 تصفح وتحميل ملفات ${peer.name}"
@@ -1116,10 +1153,18 @@ class MainActivity : AppCompatActivity() {
                 val senderName = URLDecoder.decode(headers["x-sender-name"] ?: "جهاز على الشبكة", "UTF-8")
 
                 if (pathOnly == "/ask") {
-                    val rawName = query.split("&").firstOrNull { it.startsWith("name=") }?.substringAfter("name=") ?: "ملف"
-                    val rawSize = query.split("&").firstOrNull { it.startsWith("size=") }?.substringAfter("size=")?.toLongOrNull() ?: 0L
-                    val fileName = URLDecoder.decode(rawName, "UTF-8")
-                    if (askUserPermission(senderId, senderName, fileName, rawSize)) {
+                    val rawName = getQueryParam(query, "name") ?: "ملف"
+                    val rawSize = getQueryParam(query, "size")?.toLongOrNull() ?: 0L
+                    val isFolderAsk = headers["x-is-folder"] == "1" || getQueryParam(query, "is_folder") == "1"
+                    val folderCountAsk = headers["x-folder-count"] ?: getQueryParam(query, "count") ?: "?"
+                    val baseName = URLDecoder.decode(rawName, "UTF-8")
+                    val displayName = if (isFolderAsk) {
+                        val fn = URLDecoder.decode(headers["x-folder-name"] ?: rawName, "UTF-8")
+                        "📁 مجلد «$fn» ($folderCountAsk ملف)"
+                    } else {
+                        baseName
+                    }
+                    if (askUserPermission(senderId, senderName, displayName, rawSize)) {
                         sendHttpResponse(output, "200 OK", "{\"status\":\"accepted\"}")
                     } else {
                         sendHttpResponse(output, "403 Forbidden", "{\"error\":\"rejected\"}")
@@ -1136,10 +1181,18 @@ class MainActivity : AppCompatActivity() {
                     appendLog("💬 نص مستلم من $senderName (نُسخ للحافظة):\n$receivedText")
                     sendHttpResponse(output, "200 OK")
                 } else if (pathOnly == "/upload") {
-                    val rawName = query.split("&").firstOrNull { it.startsWith("name=") }?.substringAfter("name=") ?: "received_file"
+                    val rawName = getQueryParam(query, "name") ?: "received_file"
                     val fileName = URLDecoder.decode(rawName, "UTF-8")
+                    val isFolderUpload = headers["x-is-folder"] == "1"
+                    val rawFolderName = if (isFolderUpload) {
+                        val hdrName = headers["x-folder-name"]
+                        if (!hdrName.isNullOrBlank()) URLDecoder.decode(hdrName, "UTF-8")
+                        else fileName.removeSuffix(".zip").ifBlank { "Folder" }
+                    } else ""
+                    val folderCountHdr = headers["x-folder-count"] ?: "?"
                     if (headers["x-asked"] != "1") {
-                        if (!askUserPermission(senderId, senderName, fileName, contentLength)) {
+                        val promptName = if (isFolderUpload) "📁 مجلد «$rawFolderName» ($folderCountHdr ملف)" else fileName
+                        if (!askUserPermission(senderId, senderName, promptName, contentLength)) {
                             sendHttpResponse(output, "403 Forbidden", "{\"error\":\"rejected\"}")
                             return
                         }
@@ -1147,43 +1200,97 @@ class MainActivity : AppCompatActivity() {
                     cancelTransfer = false
                     activeIncomingSocket = s
                     setActivePeer(remoteIp, headers["x-sender-port"]?.toIntOrNull() ?: peers[senderId]?.port ?: 8000, peerPins[senderId] ?: "")
-                    runOnUiThread {
-                        progressCard.visibility = View.VISIBLE
-                        progressBar.progress = 0
-                        progressText.text = "جاري استقبال: $fileName..."
-                    }
-                    try {
-                        val savedUri = saveStreamToDownloads(
-                            fileName = fileName,
-                            input = input,
-                            expectedBytes = contentLength,
-                            onProgress = { pct ->
-                                runOnUiThread {
-                                    if (!cancelTransfer) {
-                                        progressBar.progress = pct
-                                        progressText.text = "جاري استقبال: $fileName ($pct%)"
-                                    }
-                                }
-                            },
-                            shouldCancel = { cancelTransfer }
-                        )
+                    if (isFolderUpload) {
+                        val tmpZip = File(cacheDir, "recv_folder_${System.currentTimeMillis()}.zip")
                         runOnUiThread {
-                            progressCard.visibility = View.GONE
-                            Toast.makeText(this, "تم استلام $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
+                            progressCard.visibility = View.VISIBLE
+                            progressBar.progress = 0
+                            progressText.text = "📁 جاري استقبال مجلد: $rawFolderName..."
                         }
-                        recordReceivedFile(fileName, savedUri)
-                        appendLog("⬇ تم استلام \"$fileName\" ✓")
-                        sendHttpResponse(output, "200 OK")
-                    } catch (e: Exception) {
-                        runOnUiThread { progressCard.visibility = View.GONE }
-                        if (cancelTransfer) {
-                            appendLog("✖ تم إلغاء استلام \"$fileName\".")
-                        } else {
-                            appendLog("✗ فشل استلام \"$fileName\": انقطع الاتصال!")
+                        try {
+                            FileOutputStream(tmpZip).use { out ->
+                                copyWithLimit(
+                                    input = input,
+                                    output = out,
+                                    expectedBytes = contentLength,
+                                    buffer = ByteArray(524288),
+                                    onProgress = { pct: Int ->
+                                        runOnUiThread {
+                                            if (!cancelTransfer) {
+                                                progressBar.progress = pct
+                                                progressText.text = "📁 جاري استقبال مجلد: $rawFolderName ($pct%)"
+                                            }
+                                        }
+                                    },
+                                    shouldCancel = { cancelTransfer }
+                                )
+                            }
+                            runOnUiThread {
+                                if (!cancelTransfer) {
+                                    progressBar.progress = 100
+                                    progressText.text = "📂 جاري فك ضغط المجلد: $rawFolderName..."
+                                }
+                            }
+                            val (finalName, extractedCount) = extractZipToDownloads(tmpZip, rawFolderName)
+                            runOnUiThread {
+                                progressCard.visibility = View.GONE
+                                Toast.makeText(this, "تم استلام المجلد $finalName ($extractedCount ملف)", Toast.LENGTH_LONG).show()
+                            }
+                            recordReceivedFile(finalName, Uri.EMPTY, isFolder = true)
+                            appendLog("📁 تم استلام مجلد \"$finalName\" ($extractedCount ملف) في Downloads/LocalShare/$finalName ✓")
+                            sendHttpResponse(output, "200 OK")
+                        } catch (e: Exception) {
+                            runOnUiThread { progressCard.visibility = View.GONE }
+                            if (cancelTransfer) {
+                                appendLog("✖ تم إلغاء استلام المجلد \"$rawFolderName\".")
+                            } else {
+                                appendLog("✗ فشل استلام المجلد \"$rawFolderName\": ${e.message}")
+                                try { sendHttpResponse(output, "500 Internal Server Error", "{\"error\":\"extract_failed\"}") } catch (_: Exception) {}
+                            }
+                        } finally {
+                            try { tmpZip.delete() } catch (_: Exception) {}
+                            activeIncomingSocket = null
+                            clearActivePeer()
                         }
-                    } finally {
-                        activeIncomingSocket = null
-                        clearActivePeer()
+                    } else {
+                        runOnUiThread {
+                            progressCard.visibility = View.VISIBLE
+                            progressBar.progress = 0
+                            progressText.text = "جاري استقبال: $fileName..."
+                        }
+                        try {
+                            val savedUri = saveStreamToDownloads(
+                                fileName = fileName,
+                                input = input,
+                                expectedBytes = contentLength,
+                                onProgress = { pct: Int ->
+                                    runOnUiThread {
+                                        if (!cancelTransfer) {
+                                            progressBar.progress = pct
+                                            progressText.text = "جاري استقبال: $fileName ($pct%)"
+                                        }
+                                    }
+                                },
+                                shouldCancel = { cancelTransfer }
+                            )
+                            runOnUiThread {
+                                progressCard.visibility = View.GONE
+                                Toast.makeText(this, "تم استلام $fileName — اضغط «فتح» بالأعلى", Toast.LENGTH_SHORT).show()
+                            }
+                            recordReceivedFile(fileName, savedUri, isFolder = false)
+                            appendLog("⬇ تم استلام \"$fileName\" ✓")
+                            sendHttpResponse(output, "200 OK")
+                        } catch (e: Exception) {
+                            runOnUiThread { progressCard.visibility = View.GONE }
+                            if (cancelTransfer) {
+                                appendLog("✖ تم إلغاء استلام \"$fileName\".")
+                            } else {
+                                appendLog("✗ فشل استلام \"$fileName\": انقطع الاتصال!")
+                            }
+                        } finally {
+                            activeIncomingSocket = null
+                            clearActivePeer()
+                        }
                     }
                 } else {
                     sendHttpResponse(output, "404 Not Found", "{\"error\":\"not_found\"}")
@@ -1244,6 +1351,393 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 appendLog("✗ خطأ أثناء إرسال النص: ${e.message}")
+            }
+        }
+    }
+
+    private fun getQueryParam(query: String, key: String): String? {
+        val prefix = "$key="
+        return query.split("&").firstOrNull { it.startsWith(prefix) }?.substringAfter(prefix)
+    }
+
+    private fun sanitizeName(raw: String, fallback: String): String {
+        val cleaned = raw.replace(Regex("[<>:\"/\\\\|?*\\u0000-\\u001F]"), "_")
+            .trim()
+            .trimEnd('.', ' ')
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") fallback else cleaned
+    }
+
+    private fun getTreeFolderName(treeUri: Uri): String {
+        return try {
+            val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId)
+            var found: String? = null
+            contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    if (idx >= 0) found = c.getString(idx)
+                }
+            }
+            val raw = found?.takeIf { it.isNotBlank() }
+                ?: treeId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Folder" }
+            sanitizeName(raw, "Folder")
+        } catch (_: Exception) {
+            "Folder"
+        }
+    }
+
+    private fun collectTreeFiles(
+        treeUri: Uri,
+        docId: String,
+        relPrefix: String,
+        outFiles: MutableList<Pair<String, Uri>>,
+        outEmptyDirs: MutableList<String>
+    ) {
+        if (cancelTransfer) throw InterruptedIOException("cancelled")
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        var hasChild = false
+        try {
+            contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (c.moveToNext()) {
+                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                    hasChild = true
+                    val childId = if (idIdx >= 0) c.getString(idIdx) ?: continue else continue
+                    val rawChild = if (nameIdx >= 0) c.getString(nameIdx) ?: "item" else "item"
+                    val childName = sanitizeName(rawChild, "item")
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "" else ""
+                    val relPath = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        collectTreeFiles(treeUri, childId, relPath, outFiles, outEmptyDirs)
+                    } else {
+                        val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                        outFiles.add(Pair(relPath, fileUri))
+                    }
+                }
+            }
+        } catch (e: InterruptedIOException) {
+            throw e
+        } catch (_: Exception) {}
+        if (!hasChild && relPrefix.isNotEmpty()) {
+            outEmptyDirs.add(relPrefix)
+        }
+    }
+
+    private fun extractZipToDownloads(zipFile: File, rawFolderName: String): Pair<String, Int> {
+        val safeFolder = sanitizeName(rawFolderName, "Folder")
+        var extractedCount = 0
+        var finalFolderName = safeFolder
+
+        ZipFile(zipFile, Charsets.UTF_8).use { zf ->
+            val validItems = mutableListOf<Pair<ZipEntry, List<String>>>()
+            val enumEntries = zf.entries()
+            while (enumEntries.hasMoreElements()) {
+                val entry = enumEntries.nextElement()
+                val norm = entry.name.replace('\\', '/')
+                if (norm.isEmpty() || norm.contains('\u0000') || norm.startsWith("/")) continue
+                val parts = norm.split('/').filter { it.isNotEmpty() && it != "." }
+                if (parts.isEmpty() || parts.any { it == ".." || it.contains(':') }) continue
+                validItems.add(Pair(entry, parts))
+            }
+
+            var stripPrefix = false
+            if (validItems.isNotEmpty()) {
+                val firstSegs = validItems.map { it.second[0] }.toSet()
+                if (firstSegs.size == 1) {
+                    val onlySeg = firstSegs.first()
+                    val allHaveSub = validItems.all { it.second.size > 1 || it.first.isDirectory }
+                    if (allHaveSub && (sanitizeName(onlySeg, onlySeg).equals(safeFolder, ignoreCase = true) || validItems.size > 1)) {
+                        stripPrefix = true
+                    }
+                }
+            }
+
+            val totalFiles = maxOf(1, validItems.count { !it.first.isDirectory })
+            var doneFiles = 0
+            var lastPct = -1
+            val buf = ByteArray(524288)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                for ((entry, parts) in validItems) {
+                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                    val relParts = if (stripPrefix) parts.drop(1) else parts
+                    if (relParts.isEmpty() || entry.isDirectory) continue
+                    val cleanParts = relParts.map { sanitizeName(it, "item") }
+                    val fileName = cleanParts.last()
+                    val subDir = cleanParts.dropLast(1).joinToString("/")
+                    val relDir = if (subDir.isEmpty()) {
+                        "${Environment.DIRECTORY_DOWNLOADS}/LocalShare/$safeFolder"
+                    } else {
+                        "${Environment.DIRECTORY_DOWNLOADS}/LocalShare/$safeFolder/$subDir"
+                    }
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.RELATIVE_PATH, relDir)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: continue
+                    try {
+                        zf.getInputStream(entry).use { zin ->
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                var n: Int
+                                while (zin.read(buf).also { n = it } != -1) {
+                                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                                    out.write(buf, 0, n)
+                                }
+                            } ?: throw IOException("تعذر فتح ملف الكتابة")
+                        }
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                        extractedCount++
+                    } catch (e: Exception) {
+                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        throw e
+                    }
+                    doneFiles++
+                    val pct = (doneFiles * 100) / totalFiles
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        runOnUiThread {
+                            if (!cancelTransfer) {
+                                progressBar.progress = pct
+                                progressText.text = "📂 جاري فك ضغط المجلد: $safeFolder ($pct%)"
+                            }
+                        }
+                    }
+                }
+            } else {
+                val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                val localShareDir = File(baseDir, "LocalShare").apply { mkdirs() }
+                var targetRoot = File(localShareDir, safeFolder)
+                var idx = 1
+                while (targetRoot.exists()) {
+                    finalFolderName = "$safeFolder ($idx)"
+                    targetRoot = File(localShareDir, finalFolderName)
+                    idx++
+                }
+                targetRoot.mkdirs()
+                val canonicalRoot = targetRoot.canonicalPath + File.separator
+                for ((entry, parts) in validItems) {
+                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                    val relParts = if (stripPrefix) parts.drop(1) else parts
+                    if (relParts.isEmpty()) continue
+                    val cleanParts = relParts.map { sanitizeName(it, "item") }
+                    val outFile = File(targetRoot, cleanParts.joinToString(File.separator))
+                    if (!outFile.canonicalPath.startsWith(canonicalRoot) && outFile.canonicalPath != targetRoot.canonicalPath) continue
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        zf.getInputStream(entry).use { zin ->
+                            FileOutputStream(outFile).use { out ->
+                                var n: Int
+                                while (zin.read(buf).also { n = it } != -1) {
+                                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                        }
+                        extractedCount++
+                        doneFiles++
+                        val pct = (doneFiles * 100) / totalFiles
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            runOnUiThread {
+                                if (!cancelTransfer) {
+                                    progressBar.progress = pct
+                                    progressText.text = "📂 جاري فك ضغط المجلد: $finalFolderName ($pct%)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Pair(finalFolderName, extractedCount)
+    }
+
+    private fun sendFolder(treeUri: Uri, peer: Peer, pin: String) {
+        cancelTransfer = false
+        thread {
+            val folderName = getTreeFolderName(treeUri)
+            val tmpZip = File(cacheDir, "send_folder_${System.currentTimeMillis()}.zip")
+            try {
+                runOnUiThread {
+                    progressCard.visibility = View.VISIBLE
+                    progressBar.progress = 0
+                    progressText.text = "📦 جاري فحص المجلد: $folderName..."
+                }
+                val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+                val files = mutableListOf<Pair<String, Uri>>()
+                val emptyDirs = mutableListOf<String>()
+                collectTreeFiles(treeUri, treeId, "", files, emptyDirs)
+                if (files.isEmpty() && emptyDirs.isEmpty()) {
+                    runOnUiThread {
+                        progressCard.visibility = View.GONE
+                        Toast.makeText(this, "المجلد فارغ!", Toast.LENGTH_SHORT).show()
+                    }
+                    return@thread
+                }
+
+                val totalFiles = maxOf(1, files.size)
+                var lastPackPct = -1
+                val buf = ByteArray(524288)
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(tmpZip)), Charsets.UTF_8).use { zos ->
+                    zos.setLevel(Deflater.NO_COMPRESSION)
+                    for (emptyDir in emptyDirs) {
+                        if (cancelTransfer) throw InterruptedIOException("cancelled")
+                        zos.putNextEntry(ZipEntry("$folderName/$emptyDir/"))
+                        zos.closeEntry()
+                    }
+                    for ((index, pair) in files.withIndex()) {
+                        if (cancelTransfer) throw InterruptedIOException("cancelled")
+                        val (relPath, fUri) = pair
+                        try {
+                            contentResolver.openInputStream(fUri)?.use { input ->
+                                zos.putNextEntry(ZipEntry("$folderName/$relPath"))
+                                var n: Int
+                                while (input.read(buf).also { n = it } != -1) {
+                                    if (cancelTransfer) throw InterruptedIOException("cancelled")
+                                    zos.write(buf, 0, n)
+                                }
+                                zos.closeEntry()
+                            }
+                        } catch (e: InterruptedIOException) {
+                            throw e
+                        } catch (_: Exception) {}
+                        val pct = ((index + 1) * 100) / totalFiles
+                        if (pct != lastPackPct) {
+                            lastPackPct = pct
+                            runOnUiThread {
+                                if (!cancelTransfer) {
+                                    progressBar.progress = pct
+                                    progressText.text = "📦 جاري تجهيز المجلد: $folderName ($pct%)"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val totalSize = tmpZip.length()
+                val encSender = URLEncoder.encode(deviceName, "UTF-8")
+                val encFolder = URLEncoder.encode(folderName, "UTF-8")
+                val encZipName = URLEncoder.encode("$folderName.zip", "UTF-8")
+                runOnUiThread { progressCard.visibility = View.GONE }
+                appendLog("⏳ بانتظار موافقة ${peer.name} على مجلد «$folderName» (${files.size} ملف)...")
+
+                val askUrl = URL("http://${peer.ip}:${peer.port}/ask?name=$encFolder&size=$totalSize&is_folder=1&count=${files.size}")
+                val askConn = (askUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 65000
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", encSender)
+                    setRequestProperty("X-Sender-Port", receiverPort.toString())
+                    setRequestProperty("X-Is-Folder", "1")
+                    setRequestProperty("X-Folder-Name", encFolder)
+                    setRequestProperty("X-Folder-Count", files.size.toString())
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
+                }
+                val askCode = askConn.responseCode
+                askConn.disconnect()
+
+                if (cancelTransfer) return@thread
+                if (askCode == 401) {
+                    peerPins.remove(peer.id)
+                    appendLog("🔒 رمز PIN غير صحيح لجهاز ${peer.name}. أعد المحاولة.")
+                    return@thread
+                }
+                if (askCode == 403) {
+                    appendLog("✖ رفض ${peer.name} استلام مجلد «$folderName».")
+                    return@thread
+                }
+                if (askCode != 200) {
+                    appendLog("✗ تعذر إرسال المجلد إلى ${peer.name} (رمز $askCode)")
+                    return@thread
+                }
+
+                setActivePeer(peer.ip, peer.port, pin)
+                runOnUiThread {
+                    progressCard.visibility = View.VISIBLE
+                    progressBar.progress = 0
+                    progressText.text = "📁 جاري إرسال مجلد: $folderName (0%)"
+                }
+                val url = URL("http://${peer.ip}:${peer.port}/upload?name=$encZipName")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 10000
+                    readTimeout = 60000
+                    setRequestProperty("X-Sender-Id", selfId)
+                    setRequestProperty("X-Sender-Name", encSender)
+                    setRequestProperty("X-Sender-Port", receiverPort.toString())
+                    setRequestProperty("X-Asked", "1")
+                    setRequestProperty("X-Is-Folder", "1")
+                    setRequestProperty("X-Folder-Name", encFolder)
+                    setRequestProperty("X-Folder-Count", files.size.toString())
+                    if (pin.isNotEmpty()) setRequestProperty("X-Pin", pin)
+                    setFixedLengthStreamingMode(totalSize)
+                }
+                activeConnection = conn
+                var sent = 0L
+                var lastPct = -1
+                FileInputStream(tmpZip).use { input ->
+                    conn.outputStream.use { output ->
+                        var n: Int
+                        while (input.read(buf).also { n = it } != -1) {
+                            if (cancelTransfer) throw InterruptedIOException("cancelled")
+                            output.write(buf, 0, n)
+                            sent += n
+                            if (totalSize > 0) {
+                                val pct = ((sent * 100) / totalSize).toInt()
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    runOnUiThread {
+                                        if (!cancelTransfer) {
+                                            progressBar.progress = pct
+                                            progressText.text = "📁 جاري إرسال مجلد: $folderName ($pct%)"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == 200) {
+                    appendLog("📁 تم إرسال مجلد «$folderName» (${files.size} ملف) إلى ${peer.name} ✓")
+                } else {
+                    appendLog("✗ فشل إرسال مجلد «$folderName» (رمز $code)")
+                }
+            } catch (e: Exception) {
+                if (cancelTransfer) {
+                    appendLog("✖ تم إلغاء إرسال المجلد «$folderName».")
+                } else {
+                    appendLog("✗ فشل إرسال المجلد «$folderName»: انقطع الاتصال!")
+                    runOnUiThread {
+                        Toast.makeText(this, "فشل إرسال المجلد: انقطع الاتصال", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                activeConnection = null
+                clearActivePeer()
+                try { tmpZip.delete() } catch (_: Exception) {}
+                runOnUiThread { progressCard.visibility = View.GONE }
             }
         }
     }

@@ -1,3 +1,4 @@
+import re
 import io
 import os
 import sys
@@ -23,6 +24,10 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QFileDialog, QTextEdit, QFrame, QLineEdit,
     QMessageBox, QInputDialog, QScrollArea, QProgressBar
 )
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtWidgets import QWidget, QLineEdit
+import zipfile
+import tempfile
 
 try:
     import qrcode
@@ -421,6 +426,144 @@ def abort_active_sockets():
     for s in sockets:
         close_socket_immediately(s)
 
+
+def sanitize_folder_name(raw, fallback="folder"):
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(raw or "")).strip().rstrip(". ")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
+
+
+def unique_folder_path(base_dir, folder_name):
+    safe = sanitize_folder_name(folder_name, "folder")
+    candidate = os.path.join(base_dir, safe)
+    if not os.path.exists(candidate):
+        return candidate
+    idx = 1
+    while True:
+        cand = os.path.join(base_dir, f"{safe} ({idx})")
+        if not os.path.exists(cand):
+            return cand
+        idx += 1
+
+
+def pack_folder_to_temp_zip(folder_path, folder_name, cancel_event, signals):
+    safe_name = sanitize_folder_name(folder_name, "folder")
+    fd, tmp_path = tempfile.mkstemp(prefix="localshare_folder_", suffix=".zip")
+    os.close(fd)
+    file_count = 0
+    try:
+        entries = []
+        empty_dirs = []
+        for root_dir, dirs, files in os.walk(folder_path, followlinks=False):
+            if cancel_event.is_set():
+                raise InterruptedError("cancelled")
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root_dir, d))]
+            rel_root = os.path.relpath(root_dir, folder_path)
+            if rel_root == ".":
+                rel_root = ""
+            if not dirs and not files and rel_root:
+                empty_dirs.append(rel_root.replace(os.sep, "/"))
+            for fname in files:
+                fpath = os.path.join(root_dir, fname)
+                if os.path.islink(fpath):
+                    continue
+                rel = os.path.join(rel_root, fname) if rel_root else fname
+                entries.append((fpath, rel.replace(os.sep, "/")))
+
+        total = max(1, len(entries))
+        last_pct = -1
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for drel in empty_dirs:
+                if cancel_event.is_set():
+                    raise InterruptedError("cancelled")
+                zf.writestr(zipfile.ZipInfo(f"{safe_name}/{drel}/"), b"")
+
+            for idx, (fpath, rel_posix) in enumerate(entries, 1):
+                if cancel_event.is_set():
+                    raise InterruptedError("cancelled")
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    continue
+                lt = time.localtime(st.st_mtime)
+                dt = lt[:6] if lt[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                zi = zipfile.ZipInfo(f"{safe_name}/{rel_posix}", date_time=dt)
+                zi.compress_type = zipfile.ZIP_STORED
+                zi.file_size = st.st_size
+                force64 = st.st_size >= 2 * 1024 * 1024 * 1024
+                with open(fpath, "rb") as src, zf.open(zi, "w", force_zip64=force64) as dst:
+                    while True:
+                        if cancel_event.is_set():
+                            raise InterruptedError("cancelled")
+                        chunk = src.read(524288)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                file_count += 1
+                pct = int((idx * 100) / total)
+                if pct != last_pct:
+                    last_pct = pct
+                    signals.transfer_progress.emit(f"📦 جاري تجهيز المجلد: {safe_name} ({pct}%)", pct)
+        return tmp_path, file_count
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+def extract_zip_to_folder(zip_path, base_dir, raw_folder_name):
+    safe_folder = sanitize_folder_name(raw_folder_name, "folder")
+    valid_items = []
+    with zipfile.ZipFile(zip_path, mode="r") as zf:
+        for info in zf.infolist():
+            norm = info.filename.replace("\\", "/")
+            if not norm or "\x00" in norm or norm.startswith("/"):
+                continue
+            parts = [pt for pt in norm.split("/") if pt not in ("", ".")]
+            if not parts or any(pt == ".." or ":" in pt for pt in parts):
+                continue
+            valid_items.append((info, parts))
+
+        # إزالة المجلد الجذري المشترك داخل الـ zip لتجنب التكرار folder/folder
+        strip_prefix = False
+        if valid_items:
+            first_segs = {parts[0] for _, parts in valid_items}
+            if len(first_segs) == 1:
+                only_seg = next(iter(first_segs))
+                all_have_sub = all((len(parts) > 1 or info.is_dir()) for info, parts in valid_items)
+                if all_have_sub and sanitize_folder_name(only_seg, only_seg).lower() == safe_folder.lower():
+                    strip_prefix = True
+                elif all_have_sub and len(valid_items) > 1:
+                    strip_prefix = True
+
+        target_dir = unique_folder_path(base_dir, safe_folder)
+        os.makedirs(target_dir, exist_ok=True)
+        real_target = os.path.realpath(target_dir)
+        extracted_count = 0
+
+        for info, parts in valid_items:
+            rel_parts = parts[1:] if strip_prefix else parts
+            if not rel_parts:
+                continue
+            clean_parts = [sanitize_folder_name(pt, "item") for pt in rel_parts]
+            dest_path = os.path.join(target_dir, *clean_parts)
+            real_dest = os.path.realpath(dest_path)
+            if real_dest != real_target and not real_dest.startswith(real_target + os.sep):
+                continue
+            if info.is_dir():
+                os.makedirs(dest_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=524288)
+                extracted_count += 1
+
+    return target_dir, os.path.basename(target_dir), extracted_count
+
+
 def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
     class FileTransferHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -458,6 +601,10 @@ def make_handler(get_shared_dir, get_pin, is_trusted, browse_approved, signals):
             return req["accepted"]
 
         def _ask_permission(self, sender_id, sender_name, filename, filesize):
+            if self.headers.get("X-Is-Folder") == "1":
+                _rf = urllib.parse.unquote(self.headers.get("X-Folder-Name", filename))
+                _rc = self.headers.get("X-Folder-Count", "?")
+                filename = f"📁 مجلد «{_rf}» ({_rc} ملف)"
             if sender_id and is_trusted(sender_id):
                 return True
             ev = threading.Event()
@@ -736,7 +883,6 @@ class FileTransferWindow(QMainWindow):
         self.signals.peers_changed.connect(self.refresh_peers_ui)
         self.signals.confirm_receive.connect(self.on_confirm_receive)
         self.signals.file_received.connect(self.on_file_received)
-        from PyQt5.QtCore import QTimer
         QTimer.singleShot(0, self._enable_window_drop)
         self.signals.transfer_progress.connect(self.on_transfer_progress)
         self.signals.remote_cancel.connect(self.on_remote_cancel)
@@ -908,8 +1054,7 @@ class FileTransferWindow(QMainWindow):
         root.addWidget(self.progress_card)
 
         # Drag & Drop Banner
-        from PyQt5.QtCore import Qt
-        self.drop_banner = QLabel("📥 اسحب الملفات من جهازك وأفلتها هنا للإرسال السريع")
+        self.drop_banner = QLabel("📥 اسحب الملفات أو المجلدات وأفلتها هنا للإرسال السريع")
         self.drop_banner.setAlignment(Qt.AlignCenter)
         self.drop_banner.setStyleSheet(
             "QLabel { background-color: #0f172a; color: #94a3b8; "
@@ -917,6 +1062,12 @@ class FileTransferWindow(QMainWindow):
             "padding: 8px; font-weight: bold; }"
         )
         root.addWidget(self.drop_banner)
+        folder_btn_row = QHBoxLayout()
+        send_folder_btn = QPushButton("📁 إرسال مجلد كامل إلى جهاز متصل")
+        send_folder_btn.setObjectName("primaryBtn")
+        send_folder_btn.clicked.connect(self.pick_and_send_folder)
+        folder_btn_row.addWidget(send_folder_btn)
+        root.addLayout(folder_btn_row)
 
         # Recent Received File Card
         self.recent_file_card = QFrame()
@@ -1167,42 +1318,84 @@ class FileTransferWindow(QMainWindow):
         self.cancel_transfer_event.clear()
         CANCEL_TRANSFER.clear()
         enc_sender = urllib.parse.quote(self.device_name)
+
         for file_path in files:
             if self.cancel_transfer_event.is_set():
                 break
-            filename = os.path.basename(file_path)
-            file_size = os.path.getsize(file_path)
-            self.signals.log_message.emit(f"⏳ بانتظار موافقة {peer['name']} على: {filename}...")
+
+            is_folder = os.path.isdir(file_path)
+            tmp_zip_path = None
+            folder_name = ""
+            folder_count = 0
+
             try:
-                # 1. طلب الإذن أولاً
+                if is_folder:
+                    folder_name = sanitize_folder_name(os.path.basename(os.path.normpath(file_path)), "folder")
+                    self.signals.log_message.emit(f"📦 جاري تجهيز المجلد: {folder_name}...")
+                    self.signals.transfer_progress.emit(f"📦 جاري تجهيز المجلد: {folder_name} (0%)", 0)
+                    try:
+                        tmp_zip_path, folder_count = pack_folder_to_temp_zip(
+                            file_path, folder_name, self.cancel_transfer_event, self.signals
+                        )
+                    except InterruptedError:
+                        self.signals.log_message.emit(f"✖ تم إلغاء تجهيز المجلد «{folder_name}».")
+                        break
+                    except Exception as ex:
+                        self.signals.log_message.emit(f"✗ تعذر تجهيز المجلد «{folder_name}»: {ex}")
+                        continue
+                    send_path = tmp_zip_path
+                    filename = f"{folder_name}.zip"
+                    ask_name = folder_name
+                    file_size = os.path.getsize(send_path)
+                    display_label = f"مجلد «{folder_name}» ({folder_count} ملف)"
+                else:
+                    send_path = file_path
+                    filename = os.path.basename(file_path)
+                    ask_name = filename
+                    file_size = os.path.getsize(send_path)
+                    display_label = f"\"{filename}\""
+
+                self.signals.transfer_progress.emit("", -1)
+                self.signals.log_message.emit(f"⏳ بانتظار موافقة {peer['name']} على {display_label}...")
+
+                # 1. طلب الإذن قبل الإرسال
                 ask_conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=65)
-                ask_headers = {"X-Sender-Id": SELF_ID, "X-Sender-Name": enc_sender}
+                ask_query = f"/ask?name={urllib.parse.quote(ask_name)}&size={file_size}"
+                if is_folder:
+                    ask_query += f"&is_folder=1&count={folder_count}"
+                ask_conn.putrequest("GET", ask_query)
+                ask_conn.putheader("X-Sender-Id", SELF_ID)
+                ask_conn.putheader("X-Sender-Name", enc_sender)
+                if is_folder:
+                    ask_conn.putheader("X-Is-Folder", "1")
+                    ask_conn.putheader("X-Folder-Name", urllib.parse.quote(folder_name))
+                    ask_conn.putheader("X-Folder-Count", str(folder_count))
                 if pin:
-                    ask_headers["X-Pin"] = pin
-                ask_conn.request(
-                    "GET",
-                    f"/ask?name={urllib.parse.quote(filename)}&size={file_size}",
-                    headers=ask_headers
-                )
+                    ask_conn.putheader("X-Pin", pin)
+                ask_conn.endheaders()
                 ask_resp = ask_conn.getresponse()
                 ask_code = ask_resp.status
                 ask_resp.read()
                 ask_conn.close()
 
+                if self.cancel_transfer_event.is_set():
+                    break
                 if ask_code == 401:
-                    self.peer_pins.pop(peer["id"], None)
+                    pin_cache = getattr(self, "peer_pins", None)
+                    if isinstance(pin_cache, dict):
+                        pin_cache.pop(peer.get("id"), None)
                     self.signals.log_message.emit(f"🔒 رمز PIN غير صحيح لجهاز {peer['name']}. أعد المحاولة.")
-                    return
+                    break
                 if ask_code == 403:
-                    self.signals.log_message.emit(f"✖ رفض {peer['name']} استلام «{filename}».")
+                    self.signals.log_message.emit(f"✖ رفض {peer['name']} استلام {display_label}.")
                     continue
                 if ask_code != 200:
                     self.signals.log_message.emit(f"✗ تعذر الإرسال إلى {peer['name']} (رمز {ask_code})")
                     continue
 
-                # 2. إرسال الملف بعد الموافقة
+                # 2. إرسال الملف أو المجلد بعد الموافقة
                 set_active_peer(peer["ip"], peer["port"], pin)
-                conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=15)
+                conn = http.client.HTTPConnection(peer["ip"], peer["port"], timeout=20)
                 self.active_send_conn = conn
                 conn.putrequest("POST", f"/upload?name={urllib.parse.quote(filename)}")
                 conn.putheader("Content-Length", str(file_size))
@@ -1210,50 +1403,63 @@ class FileTransferWindow(QMainWindow):
                 conn.putheader("X-Sender-Name", enc_sender)
                 conn.putheader("X-Asked", "1")
                 conn.putheader("X-Sender-Port", str(PORT))
+                if is_folder:
+                    conn.putheader("X-Is-Folder", "1")
+                    conn.putheader("X-Folder-Name", urllib.parse.quote(folder_name))
+                    conn.putheader("X-Folder-Count", str(folder_count))
                 if pin:
                     conn.putheader("X-Pin", pin)
                 conn.endheaders()
+
                 sent = 0
                 last_pct = -1
-                self.signals.transfer_progress.emit(f"⬆ جاري إرسال: {filename} (0%)", 0)
-                try:
-                    with open(file_path, "rb") as f:
-                        while True:
-                            if self.cancel_transfer_event.is_set():
-                                break
-                            chunk = f.read(524288)
-                            if not chunk:
-                                break
-                            conn.send(chunk)
-                            sent += len(chunk)
-                            if file_size > 0:
-                                pct = int((sent * 100) / file_size)
-                                if pct != last_pct:
-                                    last_pct = pct
-                                    self.signals.transfer_progress.emit(f"⬆ جاري إرسال: {filename} ({pct}%)", pct)
-                    if self.cancel_transfer_event.is_set():
-                        conn.close()
-                        break
-                    resp = conn.getresponse()
-                    code = resp.status
-                    resp.read()
+                lbl_prefix = "📁 جاري إرسال مجلد:" if is_folder else "⬆ جاري إرسال:"
+                lbl_name = folder_name if is_folder else filename
+                self.signals.transfer_progress.emit(f"{lbl_prefix} {lbl_name} (0%)", 0)
+                with open(send_path, "rb") as f:
+                    while True:
+                        if self.cancel_transfer_event.is_set():
+                            break
+                        chunk = f.read(524288)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                        sent += len(chunk)
+                        if file_size > 0:
+                            pct = int((sent * 100) / file_size)
+                            if pct != last_pct:
+                                last_pct = pct
+                                self.signals.transfer_progress.emit(f"{lbl_prefix} {lbl_name} ({pct}%)", pct)
+                if self.cancel_transfer_event.is_set():
                     conn.close()
-                    if code == 200:
-                        self.signals.log_message.emit(f"✓ تم إرسال \"{filename}\" ({format_size(file_size)}) إلى {peer['name']}")
-                    else:
-                        self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']} (رمز {code})")
-                finally:
-                    self.active_send_conn = None
-                    clear_active_peer()
-                    self.signals.transfer_progress.emit("", -1)
+                    break
+                if is_folder and getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.settimeout(120)
+                    except Exception:
+                        pass
+                resp = conn.getresponse()
+                code = resp.status
+                resp.read()
+                conn.close()
+                if code == 200:
+                    self.signals.log_message.emit(f"✓ تم إرسال {display_label} ({format_size(file_size)}) إلى {peer['name']}")
+                else:
+                    self.signals.log_message.emit(f"✗ فشل إرسال {display_label} إلى {peer['name']} (رمز {code})")
             except Exception as e:
-                self.active_send_conn = None
-                clear_active_peer()
-                self.signals.transfer_progress.emit("", -1)
                 if self.cancel_transfer_event.is_set():
                     break
                 self.signals.log_message.emit(f"✗ فشل الإرسال إلى {peer['name']}: انقطع الاتصال ({e})")
                 break
+            finally:
+                self.active_send_conn = None
+                clear_active_peer()
+                self.signals.transfer_progress.emit("", -1)
+                if tmp_zip_path:
+                    try:
+                        os.remove(tmp_zip_path)
+                    except Exception:
+                        pass
 
     def push_text_to_peer(self, peer):
         pin = self._get_peer_pin(peer)
@@ -1450,7 +1656,11 @@ class FileTransferWindow(QMainWindow):
 
     def on_file_received(self, path, name):
         self.last_received_path = path
-        self.recent_file_lbl.setText(f"📄 آخر ملف مستلم: {name}")
+        if name.startswith("📁") or os.path.isdir(path):
+            lbl = f"آخر مجلد مستلم: {name}" if name.startswith("📁") else f"📁 آخر مجلد مستلم: {name}"
+            self.recent_file_lbl.setText(lbl)
+        else:
+            self.recent_file_lbl.setText(f"📄 آخر ملف مستلم: {name}")
         self.recent_file_card.show()
 
     def open_recent_file(self):
@@ -1552,7 +1762,6 @@ class FileTransferWindow(QMainWindow):
             self.signals.update_status.emit(f"فشل تحميل التحديث:\n{e}")
 
     def _enable_window_drop(self):
-        from PyQt5.QtWidgets import QWidget
         for w in self.findChildren(QWidget):
             w.setAcceptDrops(False)
         self.setAcceptDrops(True)
@@ -1561,14 +1770,14 @@ class FileTransferWindow(QMainWindow):
         if not hasattr(self, "drop_banner"):
             return
         if state == "active":
-            self.drop_banner.setText("🎯 أفلت الملفات هنا لإرسالها الآن!")
+            self.drop_banner.setText("🎯 أفلت الملفات أو المجلدات هنا لإرسالها الآن!")
             self.drop_banner.setStyleSheet(
                 "QLabel { background-color: #064e3b; color: #ecfdf5; "
                 "border: 2px dashed #34d399; border-radius: 10px; "
                 "padding: 10px; font-weight: bold; }"
             )
         else:
-            self.drop_banner.setText("📥 اسحب الملفات من جهازك وأفلتها هنا للإرسال السريع")
+            self.drop_banner.setText("📥 اسحب الملفات أو المجلدات وأفلتها هنا للإرسال السريع")
             self.drop_banner.setStyleSheet(
                 "QLabel { background-color: #0f172a; color: #94a3b8; "
                 "border: 2px dashed #334155; border-radius: 10px; "
@@ -1617,31 +1826,23 @@ class FileTransferWindow(QMainWindow):
         event.accept()
 
     def dropEvent(self, event):
-        from PyQt5.QtCore import QTimer
         self._set_drop_banner_state("idle")
         md = event.mimeData()
         if not md.hasUrls():
             event.ignore()
             return
-        files = []
-        folders = 0
+        items = []
         for u in md.urls():
             if not u.isLocalFile():
                 continue
             path = u.toLocalFile()
-            if os.path.isfile(path):
-                if path not in files:
-                    files.append(path)
-            elif os.path.isdir(path):
-                folders += 1
+            if os.path.isfile(path) or os.path.isdir(path):
+                if path not in items:
+                    items.append(path)
         event.acceptProposedAction()
-        if not files:
-            if folders > 0:
-                self.append_log("⚠ سحب المجلدات غير مدعوم حالياً — اسحب ملفات فقط.")
+        if not items:
             return
-        if folders > 0:
-            self.append_log(f"ℹ تم تجاهل {folders} مجلد وإرسال الملفات فقط.")
-        QTimer.singleShot(0, lambda f=list(files): self.send_dropped_files(f))
+        QTimer.singleShot(0, lambda f=list(items): self.send_dropped_files(f))
 
     def send_dropped_files(self, files):
         if getattr(self, "active_send_conn", None) is not None:
@@ -1662,7 +1863,7 @@ class FileTransferWindow(QMainWindow):
             chosen, ok = QInputDialog.getItem(
                 self,
                 "إرسال الملفات المسحوبة",
-                f"اختر الجهاز لإرسال {len(files)} ملف إليه:",
+                f"اختر الجهاز لإرسال {len(files)} عنصر (ملفات/مجلدات) إليه:",
                 labels,
                 0,
                 False,
@@ -1677,7 +1878,6 @@ class FileTransferWindow(QMainWindow):
             if isinstance(pin_cache, dict) and peer.get("id") in pin_cache:
                 pin = pin_cache[peer["id"]]
             else:
-                from PyQt5.QtWidgets import QLineEdit
                 val, ok = QInputDialog.getText(
                     self,
                     "رمز PIN مطلوب",
@@ -1690,8 +1890,13 @@ class FileTransferWindow(QMainWindow):
                 if isinstance(pin_cache, dict) and peer.get("id"):
                     pin_cache[peer["id"]] = pin
 
-        self.append_log(f"📥 تم التقاط {len(files)} ملف مسحوب — جاري الإرسال إلى {peer.get('name', 'جهاز')}...")
+        self.append_log(f"📥 تم تجهيز {len(files)} عنصر — جاري الإرسال إلى {peer.get('name', 'جهاز')}...")
         threading.Thread(target=self._send_files_worker, args=(peer, files, pin), daemon=True).start()
+
+    def pick_and_send_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "اختر مجلداً لإرساله")
+        if folder:
+            self.send_dropped_files([folder])
 
     def closeEvent(self, event):
         self.stop_server()
